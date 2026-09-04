@@ -1,0 +1,15 @@
+# Build & Binary outputs
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+
+# Visual Studio & IDE artifacts
+.vs/
+*.suo
+*.user
+
+# Temporary and log files
+*.tmp
+*.log

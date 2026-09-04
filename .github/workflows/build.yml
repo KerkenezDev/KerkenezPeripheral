@@ -1,0 +1,31 @@
+name: Build KerkenezRazer
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile Windows Resource
+        run: rc /nologo /fo resource.res resource.rc
+
+      - name: Compile KerkenezRazer
+        run: cl /nologo /O2 /MT /W3 /DNDEBUG /Fe:KerkenezRazer.exe main.cpp resource.res /link /SUBSYSTEM:WINDOWS
+
+      - name: Upload Executable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KerkenezRazer
+          path: KerkenezRazer.exe
