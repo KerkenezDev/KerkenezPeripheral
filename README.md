@@ -14,6 +14,8 @@ Want your Razer wireless hardware supported without running Synapse? Help us map
 2. Export the capture as a `.pcapng` file.
 3. Open an issue with your exact hardware model name, firmware version, and the attached capture.
 
+Helps are heavily appreciated for the developments of this application.
+
 ---
 
 ## ⚡ Features
