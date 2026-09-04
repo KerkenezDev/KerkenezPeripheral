@@ -6,12 +6,23 @@ Designed as part of the **Kerkenez** tool suite, it provides real-time battery s
 
 ---
 
+### Contributing Device Telemetry (`KerkenezRazer`)
+
+Want your Razer wireless hardware supported without running Synapse? Help us map the USB HID reports:
+
+1. Capture a clean Wireshark / USBPcap trace filtered on `usb.idVendor == 0x1532` while launching Synapse once to let it query battery levels.
+2. Export the capture as a `.pcapng` file.
+3. Open an issue with your exact hardware model name, firmware version, and the attached capture.
+
+---
+
 ## ⚡ Features
 
 - **Pure Native Win32 / C++**: No Electron, no Chromium, no third-party runtimes. Memory consumption typically hovers around **~1 to 3 MB** of RAM.
 - **Razer Peripherals Support**:
   - Wireless mice (DeathAdder, Viper, Basilisk, etc. via OpenRazer feature reports).
   - Wireless headsets (BlackShark V2 Pro and compatible models via HID reports).
+  - Only guaranteed to work models are DeathAdder v3 Pro and Blackshark v2 hyperspeed, for any other I need Telemetry
 - **Interactive System Tray Icon**:
   - Live tooltip with individual mouse and headset battery percentages.
   - Dynamic battery level icon reflecting the lowest connected device level.
