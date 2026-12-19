@@ -200,8 +200,7 @@ static void UpdateTrayDisplay() {
         else iconIdx = 3;
     }
 
-    g_nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
-    g_nid.uCallbackMessage = WM_TRAYICON;
+    g_nid.uFlags = NIF_TIP | NIF_ICON;
     wcsncpy_s(g_nid.szTip, 128, tip, _TRUNCATE);
     g_nid.hIcon = g_hIcons[iconIdx];
     g_currentIconIdx = iconIdx;
@@ -441,9 +440,8 @@ static void OnFlyoutExitApp(void* ctx) {
 
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == g_wmTaskbarCreated && g_wmTaskbarCreated != 0) {
+        g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         Shell_NotifyIconW(NIM_ADD, &g_nid);
-        g_nid.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
         UpdateTrayDisplay();
         return 0;
     }
@@ -465,9 +463,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
         }
         case WM_TRAYICON: {
-            UINT eventCode = (UINT)(LOWORD(lParam));
-            if (eventCode == WM_LBUTTONUP || eventCode == WM_RBUTTONUP ||
-                eventCode == WM_CONTEXTMENU || eventCode == NIN_SELECT || eventCode == NIN_KEYSELECT) {
+            UINT eventCode = (UINT)(lParam & 0xFFFF);
+            if (eventCode == WM_LBUTTONUP || eventCode == WM_RBUTTONUP) {
                 POINT pt;
                 GetCursorPos(&pt);
                 FlyoutCallbacks cb = {};
@@ -568,10 +565,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     g_nid.hIcon = g_hIcons[3];
     wcsncpy_s(g_nid.szTip, 128, APP_TITLE, _TRUNCATE);
 
-    if (Shell_NotifyIconW(NIM_ADD, &g_nid)) {
-        g_nid.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
-    }
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
 
     IpcServerCallbacks ipcCb = {0};
     ipcCb.onStatus = OnIpcStatus;

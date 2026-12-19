@@ -1706,6 +1706,7 @@ public:
 
 static FlyoutInstance* g_flyout = NULL;
 static bool g_classRegistered = false;
+static ULONGLONG g_lastDismissTick = 0;
 static const WCHAR* FLYOUT_CLASS = L"KerkenezPeripheral_TintedGlassFlyout";
 
 static LRESULT CALLBACK FlyoutWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1899,6 +1900,7 @@ void CloseFlyoutNow() {
     }
 
     g_flyout = NULL;
+    g_lastDismissTick = GetTickCount64();
     inst->DestroyResources();
     delete inst;
 
@@ -1913,6 +1915,9 @@ void CloseFlyoutNow() {
 void ToggleFlyoutAt(HWND ownerHwnd, int screenX, int screenY, const FlyoutCallbacks* cb) {
     if (IsFlyoutOpen()) {
         CloseFlyoutNow();
+        return;
+    }
+    if (g_lastDismissTick != 0 && (GetTickCount64() - g_lastDismissTick) <= 220) {
         return;
     }
 
