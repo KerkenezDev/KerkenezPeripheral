@@ -3,8 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <psapi.h>
 
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "psapi.lib")
 
 static WCHAR g_dataDirOverride[MAX_PATH] = {0};
 static bool g_migrationChecked = false;
@@ -123,6 +125,80 @@ bool GetStateFilePath(WCHAR* outPath, DWORD maxLen, bool createDir) {
     if (!GetConfigDirectory(outPath, maxLen, createDir)) return false;
     wcscat_s(outPath, maxLen, L"\\state.json");
     return true;
+}
+
+void TrimWorkingSetMemory() {
+    HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+    EmptyWorkingSet(GetCurrentProcess());
+}
+
+bool GetSuiteCliBinDir(WCHAR* outDir, DWORD maxLen) {
+    WCHAR localApp[MAX_PATH] = {0};
+    DWORD ret = GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH);
+    if (ret == 0 || ret >= maxLen - 32) return false;
+    swprintf_s(outDir, maxLen, L"%s\\Programs\\Kerkenez\\bin", localApp);
+    return true;
+}
+
+bool GetSuiteCliExePath(WCHAR* outPath, DWORD maxLen) {
+    WCHAR dir[MAX_PATH] = {0};
+    if (!GetSuiteCliBinDir(dir, MAX_PATH)) return false;
+    swprintf_s(outPath, maxLen, L"%s\\kperipheral.exe", dir);
+    return true;
+}
+
+void WriteAppRegistryInfo(const WCHAR* exePath) {
+    HKEY hKey = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, APP_REG_KEY, 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) != ERROR_SUCCESS) {
+        return;
+    }
+    RegSetValueExW(hKey, L"AppVersion", 0, REG_SZ, (const BYTE*)APP_VERSION_W,
+        (DWORD)((wcslen(APP_VERSION_W) + 1) * sizeof(WCHAR)));
+    if (exePath && exePath[0] != L'\0') {
+        RegSetValueExW(hKey, L"AppPath", 0, REG_SZ, (const BYTE*)exePath,
+            (DWORD)((wcslen(exePath) + 1) * sizeof(WCHAR)));
+    }
+    RegCloseKey(hKey);
+}
+
+static bool ReadAppRegString(const WCHAR* valueName, WCHAR* outVal, DWORD maxLen) {
+    if (!outVal || maxLen == 0) return false;
+    outVal[0] = L'\0';
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, APP_REG_KEY, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD byteSize = maxLen * sizeof(WCHAR);
+    LSTATUS st = RegQueryValueExW(hKey, valueName, NULL, &type, (LPBYTE)outVal, &byteSize);
+    RegCloseKey(hKey);
+    if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+        outVal[0] = L'\0';
+        return false;
+    }
+    outVal[maxLen - 1] = L'\0';
+    return outVal[0] != L'\0';
+}
+
+bool ReadRegisteredAppPath(WCHAR* outPath, DWORD maxLen) {
+    return ReadAppRegString(L"AppPath", outPath, maxLen);
+}
+
+bool ReadInstalledCliVersion(WCHAR* outVer, DWORD maxLen) {
+    return ReadAppRegString(L"CliVersion", outVer, maxLen);
+}
+
+bool WriteInstalledCliVersion(const WCHAR* ver) {
+    if (!ver) return false;
+    HKEY hKey = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, APP_REG_KEY, 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) != ERROR_SUCCESS) {
+        return false;
+    }
+    LSTATUS st = RegSetValueExW(hKey, L"CliVersion", 0, REG_SZ, (const BYTE*)ver,
+        (DWORD)((wcslen(ver) + 1) * sizeof(WCHAR)));
+    RegCloseKey(hKey);
+    return st == ERROR_SUCCESS;
 }
 
 bool IsAutoStartEnabled() {
@@ -515,7 +591,7 @@ static void ParseDevicesFromJson(const char* buf, size_t bufLen, PeripheralDevic
         WCHAR id[128] = {0}, contId[64] = {0}, defName[128] = {0}, custName[128] = {0};
         char typeStr[32] = {0}, protoStr[32] = {0}, chargeStr[32] = {0};
         int vidVal = 0, pidVal = 0, lastBat = -1, curBat = -1;
-        bool isIgnoredVal = false, isConnVal = false, isCachedVal = false;
+        bool isIgnoredVal = false, isHiddenVal = false, isConnVal = false, isCachedVal = false;
 
         ExtractJsonStringW(objStart, objEnd, "id", id, 128);
         ExtractJsonStringW(objStart, objEnd, stateSchema ? "container_id" : "containerId", contId, 64);
@@ -528,6 +604,7 @@ static void ParseDevicesFromJson(const char* buf, size_t bufLen, PeripheralDevic
         bool hasLastBat = ExtractJsonInt(objStart, objEnd, stateSchema ? "last_battery" : "lastBattery", &lastBat);
         bool hasCurBat = stateSchema ? ExtractJsonInt(objStart, objEnd, "battery", &curBat) : false;
         bool hasIgnored = ExtractJsonBool(objStart, objEnd, stateSchema ? "is_ignored" : "isIgnored", &isIgnoredVal);
+        bool hasHidden = ExtractJsonBool(objStart, objEnd, stateSchema ? "is_hidden" : "isHidden", &isHiddenVal);
         bool hasConn = ExtractJsonBool(objStart, objEnd, stateSchema ? "is_connected" : "isConnected", &isConnVal);
         bool hasCached = stateSchema ? ExtractJsonBool(objStart, objEnd, "is_cached", &isCachedVal) : false;
         if (stateSchema) ExtractJsonStringA(objStart, objEnd, "charging", chargeStr, sizeof(chargeStr));
@@ -555,6 +632,7 @@ static void ParseDevicesFromJson(const char* buf, size_t bufLen, PeripheralDevic
             if (defName[0] != L'\0') wcsncpy_s(devs[idx].defaultName, 128, defName, _TRUNCATE);
             wcsncpy_s(devs[idx].customName, 128, custName, _TRUNCATE);
             if (hasIgnored) devs[idx].isIgnored = isIgnoredVal;
+            if (hasHidden) devs[idx].isHidden = isHiddenVal;
             if (vidVal > 0) devs[idx].vendorId = (USHORT)vidVal;
             if (pidVal > 0) devs[idx].productId = (USHORT)pidVal;
 
@@ -666,12 +744,14 @@ bool SaveConfigAndDevices(const AppConfig* cfg, const PeripheralDevice* devs, in
             "      \"defaultName\": \"%s\",\n"
             "      \"customName\": \"%s\",\n"
             "      \"isIgnored\": %s,\n"
+            "      \"isHidden\": %s,\n"
             "      \"lastBattery\": %d,\n"
             "      \"isConnected\": %s\n"
             "    }%s\n",
             escId, escCont, GetProtocolString(devs[i].protocol), devs[i].productId,
             GetDeviceTypeString(devs[i].type), escDef, escCust,
             devs[i].isIgnored ? "true" : "false",
+            devs[i].isHidden ? "true" : "false",
             devs[i].lastBattery,
             devs[i].isConnected ? "true" : "false",
             (i + 1 < devCount) ? "," : ""
@@ -715,11 +795,13 @@ bool SaveConfigAndDevices(const AppConfig* cfg, const PeripheralDevice* devs, in
             "      \"defaultName\": \"%s\",\n"
             "      \"customName\": \"%s\",\n"
             "      \"isIgnored\": %s,\n"
+            "      \"isHidden\": %s,\n"
             "      \"lastBattery\": %d\n"
             "    }%s\n",
             escId, GetProtocolString(devs[i].protocol), devs[i].productId,
             GetDeviceTypeString(devs[i].type), escDef, escCust,
             devs[i].isIgnored ? "true" : "false",
+            devs[i].isHidden ? "true" : "false",
             devs[i].lastBattery,
             (i + 1 < devCount) ? "," : ""
         );
@@ -799,7 +881,7 @@ std::string BuildStateJson(
             "\"vendor_id\":\"0x%04X\",\"product_id\":\"0x%04X\",\"type\":\"%s\","
             "\"default_name\":\"%s\",\"custom_name\":\"%s\",\"display_name\":\"%s\","
             "\"battery\":%s,\"last_battery\":%s,\"charging\":\"%s\",\"state\":\"%s\","
-            "\"is_connected\":%s,\"is_cached\":%s,\"is_ignored\":%s}",
+            "\"is_connected\":%s,\"is_cached\":%s,\"is_ignored\":%s,\"is_hidden\":%s}",
             (i > 0) ? "," : "",
             escId, escCont, GetProtocolString(devs[i].protocol),
             devs[i].vendorId, devs[i].productId,
@@ -810,7 +892,8 @@ std::string BuildStateJson(
             GetDeviceStateString(&devs[i]),
             devs[i].isConnected ? "true" : "false",
             devs[i].isCached ? "true" : "false",
-            devs[i].isIgnored ? "true" : "false"
+            devs[i].isIgnored ? "true" : "false",
+            devs[i].isHidden ? "true" : "false"
         );
         out += item;
     }

@@ -42,9 +42,10 @@ echo Compiling Windows Resource Icon...
 rc /nologo /fo"%~dp0resource.res" "%~dp0resource.rc"
 if errorlevel 1 goto :fail
 
-echo Compiling KerkenezPeripheral.exe (Tray Daemon)...
+echo Compiling KerkenezPeripheral.exe (Tray Daemon + Lazy TintedGlass UI)...
 cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:"%~dp0KerkenezPeripheral.exe" ^
-    "%~dp0main.cpp" "%~dp0peripheral_hid.cpp" "%~dp0peripheral_state.cpp" "%~dp0peripheral_ipc.cpp" "%~dp0resource.res" ^
+    "%~dp0main.cpp" "%~dp0peripheral_hid.cpp" "%~dp0peripheral_state.cpp" "%~dp0peripheral_ipc.cpp" ^
+    "%~dp0peripheral_cli_installer.cpp" "%~dp0peripheral_flyout.cpp" "%~dp0resource.res" ^
     /link /SUBSYSTEM:WINDOWS
 if errorlevel 1 goto :fail
 

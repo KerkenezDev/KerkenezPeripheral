@@ -1,8 +1,8 @@
 #include "peripheral_core.h"
 #include "peripheral_ipc.h"
+#include "peripheral_flyout.h"
 
 #include <shellapi.h>
-#include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,25 +12,11 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
-#pragma comment(lib, "psapi.lib")
 
 #define WM_TRAYICON            (WM_USER + 1)
 #define WM_APP_REFRESH_DONE    (WM_USER + 2)
 #define WM_APP_CONFIG_RELOADED (WM_USER + 3)
 #define TIMER_ID_REFRESH       1
-
-#define IDM_REFRESH            2003
-#define IDM_AUTOSTART          2004
-#define IDM_EXIT               2005
-#define IDM_OPEN_CONFIG_FOLDER 2020
-#define IDM_INTERVAL_1M        2011
-#define IDM_INTERVAL_2M        2012
-#define IDM_INTERVAL_5M        2013
-#define IDM_INTERVAL_10M       2014
-
-#define IDM_DEVICE_BASE        3000
-#define IDM_RENAME_BASE        3100
-#define IDM_IGNORE_BASE        3200
 
 #define WPD_BATTERY_0_25       710
 #define WPD_BATTERY_25_50      711
@@ -52,11 +38,6 @@ static PeripheralDevice g_devices[MAX_TRACKED_DEVICES];
 static int g_deviceCount = 0;
 static char g_lastUpdatedUtc[40] = {0};
 
-static void TrimWorkingSetMemory() {
-    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
-    EmptyWorkingSet(GetCurrentProcess());
-}
-
 static void PersistAllStateLocked() {
     FormatUtcIso8601Now(g_lastUpdatedUtc, sizeof(g_lastUpdatedUtc));
     SaveConfigAndDevices(&g_config, g_devices, g_deviceCount);
@@ -67,24 +48,6 @@ static void PersistAllState() {
     EnterCriticalSection(&g_deviceLock);
     PersistAllStateLocked();
     LeaveCriticalSection(&g_deviceLock);
-}
-
-static void SaveRefreshInterval(DWORD intervalMs) {
-    if (!IsValidRefreshIntervalMs(intervalMs)) return;
-    EnterCriticalSection(&g_deviceLock);
-    g_config.refreshIntervalMs = intervalMs;
-    PersistAllStateLocked();
-    LeaveCriticalSection(&g_deviceLock);
-    if (g_hWnd) {
-        SetTimer(g_hWnd, TIMER_ID_REFRESH, intervalMs, NULL);
-    }
-}
-
-static void ToggleAutoStart() {
-    WCHAR exePath[MAX_PATH] = {0};
-    GetModuleFileNameW(NULL, exePath, MAX_PATH);
-    SetAutoStartEnabled(!IsAutoStartEnabled(), exePath);
-    PersistAllState();
 }
 
 static void PreloadWpdIcons(HINSTANCE hInstance) {
@@ -126,16 +89,17 @@ static unsigned __stdcall RefreshThreadProc(void* lpParam) {
     }
     LeaveCriticalSection(&g_deviceLock);
 
-    // Poll hardware outside the lock so IPC STATUS & UI stay responsive
+    // Poll hardware outside lock so IPC & flyout stay responsive
     PollAllPeripherals(snapshot, &snapshotCount, MAX_TRACKED_DEVICES);
 
     EnterCriticalSection(&g_deviceLock);
-    // Preserve any concurrent rename/ignore edits made during the HID poll
+    // Preserve any concurrent rename/ignore/hide edits made during poll
     for (int i = 0; i < snapshotCount; i++) {
         for (int g = 0; g < g_deviceCount; g++) {
             if (wcscmp(snapshot[i].persistentId, g_devices[g].persistentId) == 0) {
                 wcsncpy_s(snapshot[i].customName, 128, g_devices[g].customName, _TRUNCATE);
                 snapshot[i].isIgnored = g_devices[g].isIgnored;
+                snapshot[i].isHidden = g_devices[g].isHidden;
                 snapshot[i].lowAlertFired = g_devices[g].lowAlertFired;
                 break;
             }
@@ -170,63 +134,6 @@ static void TriggerRefresh() {
     }
 }
 
-static std::string OnIpcStatus(void* ctx) {
-    (void)ctx;
-    EnterCriticalSection(&g_deviceLock);
-    std::string json = BuildStateJson(
-        &g_config, g_devices, g_deviceCount,
-        GetCurrentProcessId(), g_lastUpdatedUtc,
-        true, "status", "ipc", true
-    );
-    LeaveCriticalSection(&g_deviceLock);
-    return json;
-}
-
-static std::string OnIpcRefresh(void* ctx) {
-    (void)ctx;
-    TriggerRefresh();
-    if (g_refreshDoneEvent) {
-        DWORD w = WaitForSingleObject(g_refreshDoneEvent, 10000);
-        if (w != WAIT_OBJECT_0) {
-            return "{\"ok\":false,\"code\":\"TIMEOUT\",\"error\":\"Peripheral refresh timed out.\"}";
-        }
-    }
-    EnterCriticalSection(&g_deviceLock);
-    std::string json = BuildStateJson(
-        &g_config, g_devices, g_deviceCount,
-        GetCurrentProcessId(), g_lastUpdatedUtc,
-        true, "refresh", "ipc", true
-    );
-    LeaveCriticalSection(&g_deviceLock);
-    return json;
-}
-
-static std::string OnIpcConfigReload(void* ctx) {
-    (void)ctx;
-    AppConfig loadedCfg = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT };
-    PeripheralDevice dummyDevs[MAX_TRACKED_DEVICES];
-    int dummyCount = 0;
-    LoadConfigAndDevices(&loadedCfg, dummyDevs, &dummyCount, MAX_TRACKED_DEVICES);
-
-    EnterCriticalSection(&g_deviceLock);
-    g_config.refreshIntervalMs = loadedCfg.refreshIntervalMs;
-    g_config.lowAlertPct = loadedCfg.lowAlertPct;
-    SaveStateSnapshot(&g_config, g_devices, g_deviceCount, GetCurrentProcessId(), g_lastUpdatedUtc);
-    LeaveCriticalSection(&g_deviceLock);
-
-    if (g_hWnd) {
-        PostMessageW(g_hWnd, WM_APP_CONFIG_RELOADED, 0, 0);
-    }
-    return "{\"ok\":true}";
-}
-
-static void OnIpcStop(void* ctx) {
-    (void)ctx;
-    if (g_hWnd) {
-        PostMessageW(g_hWnd, WM_CLOSE, 0, 0);
-    }
-}
-
 static void ShowDesktopNotification(const WCHAR* title, const WCHAR* message) {
     g_nid.uFlags = NIF_INFO;
     wcsncpy_s(g_nid.szInfoTitle, 64, title, _TRUNCATE);
@@ -246,7 +153,7 @@ static void UpdateTrayDisplay() {
     int representativeLevel = -1;
 
     for (int i = 0; i < g_deviceCount; i++) {
-        if (!g_devices[i].isConnected) continue;
+        if (!g_devices[i].isConnected || g_devices[i].isHidden) continue;
         activeCount++;
 
         const WCHAR* displayName = GetDeviceDisplayName(&g_devices[i]);
@@ -311,7 +218,8 @@ static void CheckLowBatteryAlerts() {
     int resetAt = threshold + 5;
 
     for (int i = 0; i < g_deviceCount; i++) {
-        if (g_devices[i].isConnected && !g_devices[i].isIgnored && g_devices[i].currentBattery >= 0) {
+        if (g_devices[i].isConnected && !g_devices[i].isIgnored && !g_devices[i].isHidden &&
+            g_devices[i].currentBattery >= 0) {
             if (g_devices[i].chargingState == CHARGING_CHARGING) {
                 if (g_devices[i].currentBattery > resetAt) {
                     g_devices[i].lowAlertFired = false;
@@ -337,314 +245,198 @@ static void CheckLowBatteryAlerts() {
     LeaveCriticalSection(&g_deviceLock);
 }
 
-// Rename Dialog Support
-#define IDC_RENAME_EDIT   101
-#define IDC_RENAME_SAVE   102
-#define IDC_RENAME_RESET  103
-#define IDC_RENAME_CANCEL 104
+// ===== IPC Callbacks =====
 
-struct RenameDialogData {
-    int deviceIndex;
-    HWND hEdit;
-    HWND hSaveBtn;
-    HWND hResetBtn;
-    HWND hCancelBtn;
-    HFONT hFont;
-    HFONT hBoldFont;
-    WNDPROC oldEditProc;
-};
-
-static LRESULT CALLBACK RenameEditSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_KEYDOWN) {
-        if (wParam == VK_RETURN) {
-            SendMessageW(GetParent(hWnd), WM_COMMAND, MAKEWPARAM(IDC_RENAME_SAVE, BN_CLICKED), (LPARAM)hWnd);
-            return 0;
-        } else if (wParam == VK_ESCAPE) {
-            SendMessageW(GetParent(hWnd), WM_COMMAND, MAKEWPARAM(IDC_RENAME_CANCEL, BN_CLICKED), (LPARAM)hWnd);
-            return 0;
-        }
-    }
-    RenameDialogData* pData = (RenameDialogData*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
-    if (pData && pData->oldEditProc) {
-        return CallWindowProcW(pData->oldEditProc, hWnd, msg, wParam, lParam);
-    }
-    return DefWindowProcW(hWnd, msg, wParam, lParam);
-}
-
-static LRESULT CALLBACK RenameDlgWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    RenameDialogData* pData = (RenameDialogData*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
-
-    switch (msg) {
-        case WM_CREATE: {
-            CREATESTRUCTW* cs = (CREATESTRUCTW*)lParam;
-            pData = (RenameDialogData*)cs->lpCreateParams;
-            SetWindowLongPtrW(hWnd, GWLP_USERDATA, (LONG_PTR)pData);
-
-            NONCLIENTMETRICSW ncm = { sizeof(NONCLIENTMETRICSW) };
-            SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-            pData->hFont = CreateFontIndirectW(&ncm.lfMessageFont);
-            ncm.lfMessageFont.lfWeight = FW_BOLD;
-            pData->hBoldFont = CreateFontIndirectW(&ncm.lfMessageFont);
-
-            HWND hLblDesc = CreateWindowExW(0, L"STATIC", L"Original Device Model:",
-                WS_CHILD | WS_VISIBLE, 20, 15, 360, 18, hWnd, NULL, cs->hInstance, NULL);
-            SendMessageW(hLblDesc, WM_SETFONT, (WPARAM)pData->hFont, TRUE);
-
-            EnterCriticalSection(&g_deviceLock);
-            WCHAR modelText[256];
-            swprintf_s(modelText, 256, L"%s", g_devices[pData->deviceIndex].defaultName);
-            const WCHAR* curName = GetDeviceDisplayName(&g_devices[pData->deviceIndex]);
-
-            HWND hLblModel = CreateWindowExW(0, L"STATIC", modelText,
-                WS_CHILD | WS_VISIBLE, 20, 35, 360, 20, hWnd, NULL, cs->hInstance, NULL);
-            SendMessageW(hLblModel, WM_SETFONT, (WPARAM)pData->hBoldFont, TRUE);
-
-            HWND hLblPrompt = CreateWindowExW(0, L"STATIC", L"Custom Device Name (leave empty to reset):",
-                WS_CHILD | WS_VISIBLE, 20, 65, 360, 18, hWnd, NULL, cs->hInstance, NULL);
-            SendMessageW(hLblPrompt, WM_SETFONT, (WPARAM)pData->hFont, TRUE);
-
-            pData->hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", curName,
-                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 20, 88, 360, 26, hWnd, (HMENU)IDC_RENAME_EDIT, cs->hInstance, NULL);
-            SendMessageW(pData->hEdit, WM_SETFONT, (WPARAM)pData->hFont, TRUE);
-            LeaveCriticalSection(&g_deviceLock);
-
-            SetWindowLongPtrW(pData->hEdit, GWLP_USERDATA, (LONG_PTR)pData);
-            pData->oldEditProc = (WNDPROC)SetWindowLongPtrW(pData->hEdit, GWLP_WNDPROC, (LONG_PTR)RenameEditSubclassProc);
-
-            pData->hSaveBtn = CreateWindowExW(0, L"BUTTON", L"Save",
-                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 20, 130, 95, 28, hWnd, (HMENU)IDC_RENAME_SAVE, cs->hInstance, NULL);
-            SendMessageW(pData->hSaveBtn, WM_SETFONT, (WPARAM)pData->hFont, TRUE);
-
-            pData->hResetBtn = CreateWindowExW(0, L"BUTTON", L"Reset to Default",
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 125, 130, 135, 28, hWnd, (HMENU)IDC_RENAME_RESET, cs->hInstance, NULL);
-            SendMessageW(pData->hResetBtn, WM_SETFONT, (WPARAM)pData->hFont, TRUE);
-
-            pData->hCancelBtn = CreateWindowExW(0, L"BUTTON", L"Cancel",
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 270, 130, 110, 28, hWnd, (HMENU)IDC_RENAME_CANCEL, cs->hInstance, NULL);
-            SendMessageW(pData->hCancelBtn, WM_SETFONT, (WPARAM)pData->hFont, TRUE);
-
-            SetFocus(pData->hEdit);
-            SendMessageW(pData->hEdit, EM_SETSEL, 0, -1);
-            return 0;
-        }
-        case WM_COMMAND: {
-            WORD id = LOWORD(wParam);
-            if (id == IDC_RENAME_SAVE) {
-                WCHAR newName[128] = {0};
-                GetWindowTextW(pData->hEdit, newName, 128);
-
-                WCHAR* start = newName;
-                while (*start == L' ' || *start == L'\t') start++;
-                WCHAR* end = start + wcslen(start);
-                while (end > start && (*(end - 1) == L' ' || *(end - 1) == L'\t')) end--;
-                *end = L'\0';
-
-                EnterCriticalSection(&g_deviceLock);
-                if (wcscmp(start, g_devices[pData->deviceIndex].defaultName) == 0 || wcslen(start) == 0) {
-                    g_devices[pData->deviceIndex].customName[0] = L'\0';
-                } else {
-                    wcsncpy_s(g_devices[pData->deviceIndex].customName, 128, start, _TRUNCATE);
-                }
-                PersistAllStateLocked();
-                LeaveCriticalSection(&g_deviceLock);
-
-                UpdateTrayDisplay();
-                DestroyWindow(hWnd);
-            } else if (id == IDC_RENAME_RESET) {
-                EnterCriticalSection(&g_deviceLock);
-                g_devices[pData->deviceIndex].customName[0] = L'\0';
-                PersistAllStateLocked();
-                LeaveCriticalSection(&g_deviceLock);
-
-                UpdateTrayDisplay();
-                DestroyWindow(hWnd);
-            } else if (id == IDC_RENAME_CANCEL) {
-                DestroyWindow(hWnd);
-            }
-            break;
-        }
-        case WM_DESTROY: {
-            if (pData) {
-                if (pData->hFont) DeleteObject(pData->hFont);
-                if (pData->hBoldFont) DeleteObject(pData->hBoldFont);
-            }
-            if (g_hWnd) {
-                EnableWindow(g_hWnd, TRUE);
-                SetForegroundWindow(g_hWnd);
-            }
-            break;
-        }
-        default:
-            return DefWindowProcW(hWnd, msg, wParam, lParam);
-    }
-    return 0;
-}
-
-static void OpenRenameDialog(HWND hParent, int deviceIndex) {
-    if (deviceIndex < 0 || deviceIndex >= g_deviceCount) return;
-
-    static bool s_classRegistered = false;
-    HINSTANCE hInst = GetModuleHandleW(NULL);
-    if (!s_classRegistered) {
-        WNDCLASSEXW rc = {0};
-        rc.cbSize = sizeof(WNDCLASSEXW);
-        rc.lpfnWndProc = RenameDlgWndProc;
-        rc.hInstance = hInst;
-        rc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        rc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        rc.lpszClassName = RENAME_WINDOW_CLASS;
-        RegisterClassExW(&rc);
-        s_classRegistered = true;
-    }
-
-    RenameDialogData data = {0};
-    data.deviceIndex = deviceIndex;
-
-    int width = 415;
-    int height = 215;
-
-    RECT rcWork;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &rcWork, 0);
-    int x = rcWork.left + ((rcWork.right - rcWork.left) - width) / 2;
-    int y = rcWork.top + ((rcWork.bottom - rcWork.top) - height) / 2;
-
-    HWND hDlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
-        RENAME_WINDOW_CLASS,
-        L"Rename Device - KerkenezPeripheral",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        x, y, width, height,
-        hParent, NULL, hInst, &data
+static std::string OnIpcStatus(void* ctx) {
+    (void)ctx;
+    EnterCriticalSection(&g_deviceLock);
+    std::string json = BuildStateJson(
+        &g_config, g_devices, g_deviceCount,
+        GetCurrentProcessId(), g_lastUpdatedUtc,
+        true, "status", "ipc", true
     );
-
-    if (!hDlg) return;
-
-    EnableWindow(hParent, FALSE);
-    SetForegroundWindow(hDlg);
-
-    MSG msg;
-    while (IsWindow(hDlg) && GetMessageW(&msg, NULL, 0, 0)) {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-            SendMessageW(hDlg, WM_COMMAND, MAKEWPARAM(IDC_RENAME_CANCEL, BN_CLICKED), 0);
-            continue;
-        }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    LeaveCriticalSection(&g_deviceLock);
+    return json;
 }
 
-static void ShowContextMenu(HWND hWnd) {
-    HMENU hMenu = CreatePopupMenu();
-    if (!hMenu) return;
+static std::string OnIpcRefresh(void* ctx) {
+    (void)ctx;
+    TriggerRefresh();
+    if (g_refreshDoneEvent) {
+        DWORD w = WaitForSingleObject(g_refreshDoneEvent, 10000);
+        if (w != WAIT_OBJECT_0) {
+            return "{\"ok\":false,\"code\":\"TIMEOUT\",\"error\":\"Peripheral refresh timed out.\"}";
+        }
+    }
+    EnterCriticalSection(&g_deviceLock);
+    std::string json = BuildStateJson(
+        &g_config, g_devices, g_deviceCount,
+        GetCurrentProcessId(), g_lastUpdatedUtc,
+        true, "refresh", "ipc", true
+    );
+    LeaveCriticalSection(&g_deviceLock);
+    return json;
+}
+
+static std::string OnIpcConfigReload(void* ctx) {
+    (void)ctx;
+    AppConfig loadedCfg = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT };
+    PeripheralDevice dummyDevs[MAX_TRACKED_DEVICES];
+    int dummyCount = 0;
+    LoadConfigAndDevices(&loadedCfg, dummyDevs, &dummyCount, MAX_TRACKED_DEVICES);
 
     EnterCriticalSection(&g_deviceLock);
-
-    int activeDevices = 0;
-    for (int i = 0; i < g_deviceCount; i++) {
-        const WCHAR* iconPrefix = GetDeviceIconPrefix(g_devices[i].type);
-        const WCHAR* displayName = GetDeviceDisplayName(&g_devices[i]);
-
-        WCHAR itemText[160];
-        if (!g_devices[i].isConnected) {
-            if (g_devices[i].lastBattery > 0) {
-                swprintf_s(itemText, 160, L"%s%s:  Disconnected (%d%%%s)",
-                    iconPrefix, displayName, g_devices[i].lastBattery,
-                    g_devices[i].isIgnored ? L", Ignored" : L"");
-            } else {
-                swprintf_s(itemText, 160, L"%s%s:  Disconnected%s",
-                    iconPrefix, displayName,
-                    g_devices[i].isIgnored ? L" (Ignored)" : L"");
-            }
-        } else if (g_devices[i].currentBattery >= 0) {
-            const WCHAR* suffix = L"";
-            if (g_devices[i].isIgnored) {
-                if (g_devices[i].isCached) suffix = L" (Sleep, Ignored)";
-                else if (g_devices[i].chargingState == CHARGING_CHARGING) suffix = L" (Charging, Ignored)";
-                else suffix = L" (Ignored)";
-            } else if (g_devices[i].isCached) {
-                suffix = L" (Sleep)";
-            } else if (g_devices[i].chargingState == CHARGING_CHARGING) {
-                suffix = L" (Charging)";
-            }
-            swprintf_s(itemText, 160, L"%s%s:  %d%%%s",
-                iconPrefix, displayName, g_devices[i].currentBattery, suffix);
-        } else {
-            swprintf_s(itemText, 160, L"%s%s:  --%%%s",
-                iconPrefix, displayName,
-                g_devices[i].isIgnored ? L" (Ignored)" : L"");
-        }
-
-        AppendMenuW(hMenu, MF_STRING, IDM_DEVICE_BASE + i, itemText);
-        activeDevices++;
-    }
-
-    if (activeDevices == 0) {
-        AppendMenuW(hMenu, MF_GRAYED | MF_DISABLED, 0, L"⚠️  No devices detected");
-    }
-
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-
-    HMENU hToolsMenu = CreatePopupMenu();
-    HMENU hIntervalMenu = CreatePopupMenu();
-    if (hIntervalMenu) {
-        AppendMenuW(hIntervalMenu, (g_config.refreshIntervalMs == 60000 ? MF_CHECKED : MF_STRING), IDM_INTERVAL_1M, L"1 Minute (Default)");
-        AppendMenuW(hIntervalMenu, (g_config.refreshIntervalMs == 120000 ? MF_CHECKED : MF_STRING), IDM_INTERVAL_2M, L"2 Minutes");
-        AppendMenuW(hIntervalMenu, (g_config.refreshIntervalMs == 300000 ? MF_CHECKED : MF_STRING), IDM_INTERVAL_5M, L"5 Minutes");
-        AppendMenuW(hIntervalMenu, (g_config.refreshIntervalMs == 600000 ? MF_CHECKED : MF_STRING), IDM_INTERVAL_10M, L"10 Minutes");
-    }
-
-    if (hToolsMenu) {
-        AppendMenuW(hToolsMenu, MF_STRING, IDM_REFRESH, L"🔄  Refresh Now");
-        if (hIntervalMenu) {
-            AppendMenuW(hToolsMenu, MF_POPUP, (UINT_PTR)hIntervalMenu, L"⏱️  Refresh Interval");
-        }
-
-        if (g_deviceCount > 0) {
-            HMENU hRenameSubMenu = CreatePopupMenu();
-            if (hRenameSubMenu) {
-                for (int i = 0; i < g_deviceCount; i++) {
-                    WCHAR renameText[160];
-                    swprintf_s(renameText, 160, L"%s%s...",
-                        GetDeviceIconPrefix(g_devices[i].type),
-                        GetDeviceDisplayName(&g_devices[i]));
-                    AppendMenuW(hRenameSubMenu, MF_STRING, IDM_RENAME_BASE + i, renameText);
-                }
-                AppendMenuW(hToolsMenu, MF_POPUP, (UINT_PTR)hRenameSubMenu, L"✏️  Rename Devices");
-            }
-
-            HMENU hIgnoreSubMenu = CreatePopupMenu();
-            if (hIgnoreSubMenu) {
-                for (int i = 0; i < g_deviceCount; i++) {
-                    WCHAR ignoreText[160];
-                    swprintf_s(ignoreText, 160, L"%s%s",
-                        GetDeviceIconPrefix(g_devices[i].type),
-                        GetDeviceDisplayName(&g_devices[i]));
-                    UINT flags = MF_STRING | (g_devices[i].isIgnored ? MF_CHECKED : 0);
-                    AppendMenuW(hIgnoreSubMenu, flags, IDM_IGNORE_BASE + i, ignoreText);
-                }
-                AppendMenuW(hToolsMenu, MF_POPUP, (UINT_PTR)hIgnoreSubMenu, L"🚫  Ignore Devices");
-            }
-        }
-
-        AppendMenuW(hToolsMenu, MF_SEPARATOR, 0, NULL);
-        UINT autoStartFlags = MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : 0);
-        AppendMenuW(hToolsMenu, autoStartFlags, IDM_AUTOSTART, L"🚀  Start with Windows");
-        AppendMenuW(hToolsMenu, MF_STRING, IDM_OPEN_CONFIG_FOLDER, L"📂  Open Config Folder");
-        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hToolsMenu, L"🛠️  Tools");
-    }
-
+    g_config.refreshIntervalMs = loadedCfg.refreshIntervalMs;
+    g_config.lowAlertPct = loadedCfg.lowAlertPct;
+    SaveStateSnapshot(&g_config, g_devices, g_deviceCount, GetCurrentProcessId(), g_lastUpdatedUtc);
     LeaveCriticalSection(&g_deviceLock);
 
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"❌  Exit");
+    if (g_hWnd) {
+        PostMessageW(g_hWnd, WM_APP_CONFIG_RELOADED, 0, 0);
+    }
+    return "{\"ok\":true}";
+}
 
-    POINT pt;
-    GetCursorPos(&pt);
-    SetForegroundWindow(hWnd);
-    TrackPopupMenuEx(hMenu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, hWnd, NULL);
-    PostMessageW(hWnd, WM_NULL, 0, 0);
-    DestroyMenu(hMenu);
-    TrimWorkingSetMemory();
+static void OnIpcStop(void* ctx) {
+    (void)ctx;
+    if (g_hWnd) {
+        PostMessageW(g_hWnd, WM_CLOSE, 0, 0);
+    }
+}
+
+// ===== Flyout UI Callbacks =====
+
+static void OnFlyoutGetSnapshot(void* ctx, FlyoutSnapshot* outSnap) {
+    (void)ctx;
+    EnterCriticalSection(&g_deviceLock);
+    outSnap->config = g_config;
+    outSnap->autoStart = IsAutoStartEnabled();
+    outSnap->deviceCount = g_deviceCount;
+    if (g_deviceCount > 0) {
+        memcpy(outSnap->devices, g_devices, sizeof(PeripheralDevice) * g_deviceCount);
+    }
+    LeaveCriticalSection(&g_deviceLock);
+}
+
+static void OnFlyoutRefresh(void* ctx) {
+    (void)ctx;
+    TriggerRefresh();
+}
+
+static void OnFlyoutClearDevices(void* ctx) {
+    (void)ctx;
+    EnterCriticalSection(&g_deviceLock);
+    g_deviceCount = 0;
+    memset(g_devices, 0, sizeof(g_devices));
+    PersistAllStateLocked();
+    LeaveCriticalSection(&g_deviceLock);
+    UpdateTrayDisplay();
+    TriggerRefresh();
+}
+
+static void OnFlyoutRename(void* ctx, const WCHAR* persistentId, const WCHAR* newCustomName) {
+    (void)ctx;
+    if (!persistentId) return;
+    WCHAR trimmed[128] = {0};
+    if (newCustomName) {
+        const WCHAR* s = newCustomName;
+        while (*s == L' ' || *s == L'\t') s++;
+        wcsncpy_s(trimmed, 128, s, _TRUNCATE);
+        size_t len = wcslen(trimmed);
+        while (len > 0 && (trimmed[len - 1] == L' ' || trimmed[len - 1] == L'\t')) {
+            trimmed[--len] = L'\0';
+        }
+    }
+
+    EnterCriticalSection(&g_deviceLock);
+    for (int i = 0; i < g_deviceCount; i++) {
+        if (wcscmp(g_devices[i].persistentId, persistentId) == 0) {
+            if (trimmed[0] == L'\0' || wcscmp(trimmed, g_devices[i].defaultName) == 0) {
+                g_devices[i].customName[0] = L'\0';
+            } else {
+                wcsncpy_s(g_devices[i].customName, 128, trimmed, _TRUNCATE);
+            }
+            PersistAllStateLocked();
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_deviceLock);
+    UpdateTrayDisplay();
+}
+
+static void OnFlyoutToggleIgnore(void* ctx, const WCHAR* persistentId) {
+    (void)ctx;
+    if (!persistentId) return;
+    EnterCriticalSection(&g_deviceLock);
+    for (int i = 0; i < g_deviceCount; i++) {
+        if (wcscmp(g_devices[i].persistentId, persistentId) == 0) {
+            g_devices[i].isIgnored = !g_devices[i].isIgnored;
+            PersistAllStateLocked();
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_deviceLock);
+    UpdateTrayDisplay();
+}
+
+static void OnFlyoutSetHidden(void* ctx, const WCHAR* persistentId, bool hidden) {
+    (void)ctx;
+    if (!persistentId) return;
+    EnterCriticalSection(&g_deviceLock);
+    for (int i = 0; i < g_deviceCount; i++) {
+        if (wcscmp(g_devices[i].persistentId, persistentId) == 0) {
+            g_devices[i].isHidden = hidden;
+            PersistAllStateLocked();
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_deviceLock);
+    UpdateTrayDisplay();
+}
+
+static void OnFlyoutSetInterval(void* ctx, DWORD intervalMs) {
+    (void)ctx;
+    if (!IsValidRefreshIntervalMs(intervalMs)) return;
+    EnterCriticalSection(&g_deviceLock);
+    g_config.refreshIntervalMs = intervalMs;
+    PersistAllStateLocked();
+    LeaveCriticalSection(&g_deviceLock);
+    if (g_hWnd) {
+        SetTimer(g_hWnd, TIMER_ID_REFRESH, intervalMs, NULL);
+    }
+}
+
+static void OnFlyoutSetLowAlert(void* ctx, int lowAlertPct) {
+    (void)ctx;
+    if (lowAlertPct < MIN_LOW_ALERT_PCT) lowAlertPct = MIN_LOW_ALERT_PCT;
+    if (lowAlertPct > MAX_LOW_ALERT_PCT) lowAlertPct = MAX_LOW_ALERT_PCT;
+    EnterCriticalSection(&g_deviceLock);
+    g_config.lowAlertPct = lowAlertPct;
+    PersistAllStateLocked();
+    LeaveCriticalSection(&g_deviceLock);
+}
+
+static void OnFlyoutToggleAutoStart(void* ctx) {
+    (void)ctx;
+    WCHAR exePath[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    SetAutoStartEnabled(!IsAutoStartEnabled(), exePath);
+    PersistAllState();
+}
+
+static void OnFlyoutOpenConfig(void* ctx) {
+    (void)ctx;
+    WCHAR dirPath[MAX_PATH] = {0};
+    if (GetConfigDirectory(dirPath, MAX_PATH, true)) {
+        ShellExecuteW(NULL, L"open", dirPath, NULL, NULL, SW_SHOWNORMAL);
+    }
+}
+
+static void OnFlyoutExitApp(void* ctx) {
+    (void)ctx;
+    if (g_hWnd) {
+        PostMessageW(g_hWnd, WM_CLOSE, 0, 0);
+    }
 }
 
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -660,7 +452,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_APP_REFRESH_DONE: {
             UpdateTrayDisplay();
             CheckLowBatteryAlerts();
-            TrimWorkingSetMemory();
+            NotifyFlyoutDataChanged();
+            if (!IsFlyoutOpen()) TrimWorkingSetMemory();
             break;
         }
         case WM_APP_CONFIG_RELOADED: {
@@ -668,50 +461,28 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             DWORD interval = g_config.refreshIntervalMs;
             LeaveCriticalSection(&g_deviceLock);
             SetTimer(hWnd, TIMER_ID_REFRESH, interval, NULL);
+            NotifyFlyoutDataChanged();
             break;
         }
         case WM_TRAYICON: {
             UINT eventCode = (UINT)(LOWORD(lParam));
             if (eventCode == WM_LBUTTONUP || eventCode == WM_RBUTTONUP ||
                 eventCode == WM_CONTEXTMENU || eventCode == NIN_SELECT || eventCode == NIN_KEYSELECT) {
-                ShowContextMenu(hWnd);
-            }
-            break;
-        }
-        case WM_COMMAND: {
-            UINT cmd = LOWORD(wParam);
-            if (cmd == IDM_REFRESH) {
-                TriggerRefresh();
-            } else if (cmd == IDM_INTERVAL_1M) {
-                SaveRefreshInterval(60000);
-            } else if (cmd == IDM_INTERVAL_2M) {
-                SaveRefreshInterval(120000);
-            } else if (cmd == IDM_INTERVAL_5M) {
-                SaveRefreshInterval(300000);
-            } else if (cmd == IDM_INTERVAL_10M) {
-                SaveRefreshInterval(600000);
-            } else if (cmd == IDM_AUTOSTART) {
-                ToggleAutoStart();
-            } else if (cmd == IDM_OPEN_CONFIG_FOLDER) {
-                WCHAR dirPath[MAX_PATH];
-                if (GetConfigDirectory(dirPath, MAX_PATH, true)) {
-                    ShellExecuteW(NULL, L"open", dirPath, NULL, NULL, SW_SHOWNORMAL);
-                }
-            } else if (cmd >= IDM_DEVICE_BASE && cmd < IDM_DEVICE_BASE + MAX_TRACKED_DEVICES) {
-                OpenRenameDialog(hWnd, (int)(cmd - IDM_DEVICE_BASE));
-            } else if (cmd >= IDM_RENAME_BASE && cmd < IDM_RENAME_BASE + MAX_TRACKED_DEVICES) {
-                OpenRenameDialog(hWnd, (int)(cmd - IDM_RENAME_BASE));
-            } else if (cmd >= IDM_IGNORE_BASE && cmd < IDM_IGNORE_BASE + MAX_TRACKED_DEVICES) {
-                int devIdx = (int)(cmd - IDM_IGNORE_BASE);
-                EnterCriticalSection(&g_deviceLock);
-                if (devIdx >= 0 && devIdx < g_deviceCount) {
-                    g_devices[devIdx].isIgnored = !g_devices[devIdx].isIgnored;
-                    PersistAllStateLocked();
-                }
-                LeaveCriticalSection(&g_deviceLock);
-                UpdateTrayDisplay();
-            } else if (cmd == IDM_EXIT) {
-                DestroyWindow(hWnd);
+                POINT pt;
+                GetCursorPos(&pt);
+                FlyoutCallbacks cb = {};
+                cb.getSnapshot = OnFlyoutGetSnapshot;
+                cb.onRefresh = OnFlyoutRefresh;
+                cb.onClearDeviceList = OnFlyoutClearDevices;
+                cb.onRenameDevice = OnFlyoutRename;
+                cb.onToggleIgnore = OnFlyoutToggleIgnore;
+                cb.onSetHidden = OnFlyoutSetHidden;
+                cb.onSetInterval = OnFlyoutSetInterval;
+                cb.onSetLowAlert = OnFlyoutSetLowAlert;
+                cb.onToggleAutoStart = OnFlyoutToggleAutoStart;
+                cb.onOpenConfigFolder = OnFlyoutOpenConfig;
+                cb.onExitApp = OnFlyoutExitApp;
+                ToggleFlyoutAt(hWnd, pt.x, pt.y, &cb);
             }
             break;
         }
@@ -727,6 +498,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_DESTROY: {
             KillTimer(hWnd, TIMER_ID_REFRESH);
+            CloseFlyoutNow();
             StopIpcServer();
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             for (int i = 0; i < 4; i++) {
@@ -762,6 +534,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     WCHAR exePath[MAX_PATH] = {0};
     GetModuleFileNameW(NULL, exePath, MAX_PATH);
     MigrateLegacyAutoStartIfNeeded(exePath);
+    WriteAppRegistryInfo(exePath);
 
     InitializeCriticalSection(&g_deviceLock);
     g_refreshDoneEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
@@ -801,7 +574,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     }
 
     IpcServerCallbacks ipcCb = {0};
-    ipcCb.context = NULL;
     ipcCb.onStatus = OnIpcStatus;
     ipcCb.onRefresh = OnIpcRefresh;
     ipcCb.onConfigReload = OnIpcConfigReload;
@@ -822,6 +594,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         DispatchMessageW(&msg);
     }
 
+    CloseFlyoutNow();
     StopIpcServer();
     if (g_refreshDoneEvent) {
         CloseHandle(g_refreshDoneEvent);

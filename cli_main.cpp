@@ -391,6 +391,13 @@ static bool ParseDaemonPidFromPing(const std::string& resp, DWORD* outPid) {
 }
 
 static bool LocateDaemonExecutable(WCHAR* outPath, DWORD maxLen) {
+    WCHAR regPath[MAX_PATH] = {0};
+    if (ReadRegisteredAppPath(regPath, MAX_PATH) &&
+        GetFileAttributesW(regPath) != INVALID_FILE_ATTRIBUTES) {
+        wcsncpy_s(outPath, maxLen, regPath, _TRUNCATE);
+        return true;
+    }
+
     WCHAR selfPath[MAX_PATH] = {0};
     if (GetModuleFileNameW(NULL, selfPath, MAX_PATH) > 0) {
         WCHAR dir[MAX_PATH];
@@ -534,7 +541,7 @@ static std::string BuildSpeechJson(
 
     std::vector<const PeripheralDevice*> reported;
     for (int i = 0; i < count; i++) {
-        if (!includeAllEvenIgnored && devs[i].isIgnored) continue;
+        if (!includeAllEvenIgnored && (devs[i].isIgnored || devs[i].isHidden)) continue;
         if (!devs[i].isConnected && !includeAllEvenIgnored) continue;
         reported.push_back(&devs[i]);
     }
@@ -804,6 +811,7 @@ static int HandleDevices(const GlobalOptions& opts) {
                  wcscmp(detected[i].containerId, saved[s].containerId) == 0)) {
                 wcsncpy_s(detected[i].customName, 128, saved[s].customName, _TRUNCATE);
                 detected[i].isIgnored = saved[s].isIgnored;
+                detected[i].isHidden = saved[s].isHidden;
                 detected[i].lastBattery = saved[s].lastBattery;
                 break;
             }
@@ -828,14 +836,15 @@ static int HandleDevices(const GlobalOptions& opts) {
             sprintf_s(item, sizeof(item),
                 "%s{\"id\":\"%s\",\"protocol\":\"%s\",\"vendor_id\":\"0x%04X\",\"product_id\":\"0x%04X\","
                 "\"type\":\"%s\",\"default_name\":\"%s\",\"custom_name\":\"%s\",\"display_name\":\"%s\","
-                "\"is_connected\":%s,\"is_ignored\":%s,\"supported\":true}",
+                "\"is_connected\":%s,\"is_ignored\":%s,\"is_hidden\":%s,\"supported\":true}",
                 (i > 0) ? "," : "",
                 escId, GetProtocolString(detected[i].protocol),
                 detected[i].vendorId, detected[i].productId,
                 GetDeviceTypeString(detected[i].type),
                 escDef, escCust, escDisp,
                 detected[i].isConnected ? "true" : "false",
-                detected[i].isIgnored ? "true" : "false"
+                detected[i].isIgnored ? "true" : "false",
+                detected[i].isHidden ? "true" : "false"
             );
             out += item;
         }

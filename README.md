@@ -14,7 +14,9 @@ Designed as part of the **Kerkenez** tool suite, it provides real-time battery l
   - **Keychron** 2.4 GHz wireless mice (e.g., Keychron M6 via vendor HID `0xFFC1`).
   - **Bluetooth LE Battery Service** (GATT `0x180F` / `0x2A19` — Xbox controllers, BT mice/keyboards/headsets).
   - **Standard USB HID Power / Battery** (`0x84` Power Device, `0x85` Battery System, `0x0C` Consumer Control).
-- **Multi-Device Tracking & Container ID Deduplication**: Tracks up to 32 simultaneous peripherals with custom renaming and per-device tray/alert ignore toggles.
+- **Multi-Device Tracking & Container ID Deduplication**: Tracks up to 32 simultaneous peripherals with smooth expandable dropdowns for inline renaming, ignoring, and hiding (with confirmation & Unhide drawer in Settings).
+- **Lazy-Loaded TintedGlass Tray Flyout**: Windhawk-style frosted Acrylic popup matching `KerkenezVault` and `KerkenezMusic` — zero UI/DWM/DIB resources sit in memory while closed, and everything unloads + trims the working set immediately on dismiss.
+- **Built-in CLI Installer**: One-click `Install CLI` / `Update CLI` / `CLI Installed` button in Settings backed by `HKCU\Software\Kerkenez\Peripheral\CliVersion` with HTTPS + SHA-256 verification.
 - **Configurable Low-Battery Alerts**: Suppresses alerts while charging, persists `LowBatteryAlertPct` (default `15%`, reset hysteresis `+5%`).
 - **Companion Console CLI (`kperipheral.exe`)**:
   - Adheres to the Kerkenez Suite CLI & Voice Agent Contract (`v1`).
@@ -77,7 +79,7 @@ build.bat
 Or from a **Developer Command Prompt for VS**:
 ```cmd
 rc /nologo /fo resource.res resource.rc
-cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:KerkenezPeripheral.exe main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp resource.res /link /SUBSYSTEM:WINDOWS
+cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:KerkenezPeripheral.exe main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp peripheral_cli_installer.cpp peripheral_flyout.cpp resource.res /link /SUBSYSTEM:WINDOWS
 cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:kperipheral.exe cli_main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp /link /SUBSYSTEM:CONSOLE
 ```
 

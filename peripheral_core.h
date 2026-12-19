@@ -14,14 +14,15 @@
 #include <windows.h>
 #include <string>
 
-#define APP_VERSION_A "0.2.0"
-#define APP_VERSION_W L"0.2.0"
+#define APP_VERSION_A "0.3.0"
+#define APP_VERSION_W L"0.3.0"
 
 #define APP_TITLE L"KerkenezPeripheral"
 #define WINDOW_CLASS L"KerkenezPeripheralNativeTrayClass"
 #define RENAME_WINDOW_CLASS L"KerkenezPeripheralRenameClass"
 #define MUTEX_NAME L"KerkenezPeripheral_Native_SingleInstance_Mutex_9876"
 
+#define APP_REG_KEY L"Software\\Kerkenez\\Peripheral"
 #define RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define RUN_VALUE_NAME L"KerkenezPeripheral"
 #define LEGACY_RUN_VALUE_RAZER L"KerkenezRazer"
@@ -83,6 +84,7 @@ struct PeripheralDevice {
     bool isConnected;
     bool lowAlertFired;
     bool isIgnored;
+    bool isHidden;
     WCHAR queryPath[512];
     WCHAR candidatePaths[MAX_CANDIDATE_PATHS][512];
     int candidatePathCount;
@@ -128,6 +130,14 @@ bool GetConfigDirectory(WCHAR* outDir, DWORD maxLen, bool createIfMissing);
 bool GetDevicesFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
 bool GetConfigFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
 bool GetStateFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
+
+void TrimWorkingSetMemory();
+bool GetSuiteCliBinDir(WCHAR* outDir, DWORD maxLen);
+bool GetSuiteCliExePath(WCHAR* outPath, DWORD maxLen);
+void WriteAppRegistryInfo(const WCHAR* exePath);
+bool ReadRegisteredAppPath(WCHAR* outPath, DWORD maxLen);
+bool ReadInstalledCliVersion(WCHAR* outVer, DWORD maxLen);
+bool WriteInstalledCliVersion(const WCHAR* ver);
 
 bool IsAutoStartEnabled();
 void MigrateLegacyAutoStartIfNeeded(const WCHAR* currentExePath);
