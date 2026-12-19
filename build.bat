@@ -1,5 +1,7 @@
 @echo off
 
+set "PATH=%PATH:"=%"
+
 echo =======================================================
 echo Compiling KerkenezRazer (Pure Native Win32)
 echo =======================================================
