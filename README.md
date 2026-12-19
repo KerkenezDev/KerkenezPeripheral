@@ -1,131 +1,99 @@
-# KerkenezRazer
+# KerkenezPeripheral
 
-**KerkenezRazer** is an ultra-lightweight, pure Win32 native battery monitor and system tray companion for Razer and standard wireless peripherals (mice, headsets, keyboards, gamepads, and more).
+**KerkenezPeripheral** (formerly `KerkenezRazer`) is an ultra-lightweight, pure Win32 native battery monitor, system tray daemon, and companion CLI (`kperipheral.exe`) for wireless peripherals (mice, headsets, keyboards, gamepads, and more).
 
-Designed as part of the **Kerkenez** tool suite, it provides real-time battery status, low-battery notifications, custom device naming, and tray monitoring with virtually zero overhead.
-
----
-
-### Contributing Device Telemetry (`KerkenezRazer`)
-
-Want your Razer wireless hardware supported without running Synapse? Help us map the USB HID reports:
-
-1. Capture a clean Wireshark / USBPcap trace filtered on `usb.idVendor == 0x1532` while launching Synapse once to let it query battery levels.
-2. Export the capture as a `.pcapng` file.
-3. Open an issue with your exact hardware model name, firmware version, and the attached capture.
-
-Helps are heavily appreciated for the developments of this application.
+Designed as part of the **Kerkenez** tool suite, it provides real-time battery levels, charging status (OpenRazer `class 0x07, cmd 0x84`), low-battery alerts, custom device naming, and voice-agent-ready CLI output with virtually zero overhead.
 
 ---
 
-## ⚡ Features
+## Features
 
-- **Pure Native Win32 / C++**: No Electron, no Chromium, no third-party runtimes. Memory consumption typically hovers around **~1 to 3 MB** of RAM.
-- **Multiple Simultaneous Devices**:
-  - Connect and monitor multiple wireless peripherals simultaneously.
-  - Automatically identifies and groups physical hardware endpoints via Windows Container IDs and composite device topology to avoid duplicate entries.
-- **Universal Non-Razer Standard Device Support**:
-  - **Bluetooth LE Battery Service (GATT `0x180F` / `0x2A19`)**: Natively supports any standard Bluetooth LE device that adheres to standard Bluetooth SIG Battery Service (e.g., Xbox Wireless Controllers, Bluetooth mice, keyboards, and headsets).
-  - **Standard USB HID Power Device & Battery Protocol**: Queries devices adhering to standard USB-IF HID specifications (Usage Pages `0x84` Power Device, `0x85` Battery System, and `0x0C` Consumer Control battery usages `0x83`/`0x44`/`0x84`).
-  - Works out-of-the-box with any standard device with zero vendor-specific code!
-- **Keychron Wireless Hardware Support**:
-  - Keychron wireless mice (including Keychron M6 and M-series 2.4 GHz USB wireless receivers / dongles) via custom vendor HID endpoints (`0xFFC1` / `0x01`).
-- **Razer Hardware Support**:
-  - Wireless mice (DeathAdder, Viper, Basilisk, Naga, Cobra, etc. via OpenRazer feature reports).
-  - Wireless headsets (BlackShark V2 HyperSpeed, BlackShark V2 Pro, Barracuda, and compatible models via HID reports).
-  - Wireless keyboards (BlackWidow, DeathStalker, Huntsman, and compatible models).
-- **Custom Device Renaming**:
-  - Rename any detected peripheral directly from the tray context menu or the **🛠️ Tools ➔ ✏️ Rename Devices** submenu.
-  - Native Win32 dialog with keyboard shortcuts (`Enter` to save, `Esc` to cancel, and **Reset to Default** option).
-- **Ignore Devices from Tray Icon**:
-  - Toggle peripherals in the **🛠️ Tools ➔ 🚫 Ignore Devices** submenu to prevent them from changing the system tray icon or triggering low-battery popups.
-  - Ignored devices remain fully visible in the right-click menu with live battery status, tagged as `(Ignored)`.
-- **Interactive System Tray Icon**:
-  - Live tooltip listing all connected devices with custom names and real-time battery percentages.
-  - Dynamic battery level icon reflecting the lowest connected device level.
-  - Individual sleep mode indicators (`(Sleep)`) when peripherals enter power-saving states.
-- **Per-Device Low Battery Notifications**:
-  - Independent desktop toast alerts when any peripheral drops to 15% or below.
-- **Configurable Refresh Intervals**:
-  - 1 minute (default), 2 minutes, 5 minutes, or 10 minutes directly from the context menu.
-- **Auto-Start with Windows**:
-  - One-click toggle in the tray menu.
-- **Centralized Configuration & Device Storage**:
-  - Device registry and custom names are stored at `%APPDATA%\Kerkenez\razer\devices.json`.
-  - App configuration is maintained at `%APPDATA%\Kerkenez\razer\config.json`.
+- **Pure Native Win32 / C++**: Zero external runtimes, zero third-party dependencies.
+- **Multi-Vendor Wireless Support**:
+  - **Razer** wireless mice, headsets, and keyboards (OpenRazer 91-byte feature reports with charge level `0x80` and charging status `0x84`, plus BlackShark 64-byte HID reports).
+  - **Keychron** 2.4 GHz wireless mice (e.g., Keychron M6 via vendor HID `0xFFC1`).
+  - **Bluetooth LE Battery Service** (GATT `0x180F` / `0x2A19` — Xbox controllers, BT mice/keyboards/headsets).
+  - **Standard USB HID Power / Battery** (`0x84` Power Device, `0x85` Battery System, `0x0C` Consumer Control).
+- **Multi-Device Tracking & Container ID Deduplication**: Tracks up to 32 simultaneous peripherals with custom renaming and per-device tray/alert ignore toggles.
+- **Configurable Low-Battery Alerts**: Suppresses alerts while charging, persists `LowBatteryAlertPct` (default `15%`, reset hysteresis `+5%`).
+- **Companion Console CLI (`kperipheral.exe`)**:
+  - Adheres to the Kerkenez Suite CLI & Voice Agent Contract (`v1`).
+  - Talks to the running tray daemon over a same-user ACL Named Pipe (`\\.\pipe\KerkenezPeripheral_IPC_<user>`) with automatic fallback to `state.json` or direct one-shot HID/BLE queries.
+  - Supports `--json`, `--speech`, `--manifest`, `--skill`, `--version`, `--help`, and `--data-dir` (omits `--mcp` by design).
 
 ---
 
-## 🛠️ Configuration & Storage
+## Companion CLI (`kperipheral.exe`)
 
-Configuration and device settings are automatically maintained in JSON format under:
+Install `kperipheral.exe` to `%LOCALAPPDATA%\Programs\Kerkenez\bin\kperipheral.exe`.
+
+### Read Commands
+```powershell
+kperipheral status [--fresh] [--json] [--speech]
+kperipheral battery [mouse|headset|keyboard|controller|all|<name>] [--fresh] [--json] [--speech]
+kperipheral devices [--json]
+kperipheral config get [--json]
+```
+
+### Mutating Commands (`impact: "low"`)
+```powershell
+kperipheral refresh [--json] [--speech]
+kperipheral config set [--interval 1m|2m|5m|10m] [--autostart on|off] [--low-alert <5..50>] [--json]
+kperipheral daemon <start|stop|restart|status> [--json]
+```
+
+### Agent Integration Flags
+```powershell
+kperipheral --manifest   # Declarative plugin.json (schema_version: 1) with dynamic hotwords
+kperipheral --skill      # Bundled SKILL.md agent guide
+kperipheral --version    # Semver output (supports --json)
+```
+
+---
+
+## Configuration & Migration
+
+Configuration and runtime state are stored atomically under:
 ```text
-%APPDATA%\Kerkenez\razer\
+%APPDATA%\Kerkenez\peripheral\
 ```
+- `config.json`: global settings (`RefreshIntervalMs`, `LowBatteryAlertPct`, `StartWithWindows`) and device list.
+- `devices.json`: tracked devices, custom names, ignore flags, and last known battery levels.
+- `state.json`: timestamped `snake_case` snapshot (`schema_version: 1`, `updated_at`, `daemon_pid`, `charging`, `state`).
 
-### `devices.json`
-Stores tracked devices, custom names, last known battery levels, and connection statuses:
-```json
-{
-  "devices": [
-    {
-      "id": "VID_1532_PID_00B7_8_1fc6dfb7_0",
-      "containerId": "{D86431B6-A5F6-50F3-9F72-97BE7A719893}",
-      "pid": "0x00B7",
-      "type": "mouse",
-      "defaultName": "Razer DeathAdder V3 Pro",
-      "customName": "Main Gaming Mouse",
-      "lastBattery": 92,
-      "isConnected": true
-    },
-    {
-      "id": "VID_1532_PID_0565_8_2dc6a837_0",
-      "containerId": "{FEC3BF0F-2180-5CED-AEEB-DFB45C54FB17}",
-      "pid": "0x0565",
-      "type": "headset",
-      "defaultName": "Razer BlackShark V2 HS 2.4",
-      "customName": "Wireless Headset",
-      "lastBattery": 66,
-      "isConnected": true
-    }
-  ]
-}
-```
-
-### `config.json`
-Maintains global application settings alongside synchronized device lists:
-```json
-{
-  "RefreshIntervalMs": 60000,
-  "LastMouseBattery": 92,
-  "LastHeadsetBattery": 66,
-  "StartWithWindows": true,
-  "devices": [ ... ]
-}
-```
+**Automatic migration from `KerkenezRazer`:** On first launch, if `%APPDATA%\Kerkenez\peripheral\` has no `config.json`/`devices.json` yet, existing files from `%APPDATA%\Kerkenez\razer\` are copied non-destructively, and legacy `HKCU\...\Run` entries (`KerkenezRazer`, `Razer Charge`) are migrated cleanly to `KerkenezPeripheral`.
 
 ---
 
-## 🚀 Building Locally
+## Building Locally
 
 ### Prerequisites
-- **Visual Studio 2022** (Build Tools, Community, Professional, or Enterprise) with C++ Desktop Development tools installed.
+- **Visual Studio 2022** (Build Tools, Community, Professional, or Enterprise) with C++ Desktop Development tools.
 
-### Build Instructions
-Run the automated build script:
+### Build
 ```cmd
 build.bat
 ```
-Or compile directly from a **Developer Command Prompt for VS**:
+Or from a **Developer Command Prompt for VS**:
 ```cmd
 rc /nologo /fo resource.res resource.rc
-cl /nologo /O2 /MT /W3 /DNDEBUG /Fe:KerkenezRazer.exe main.cpp resource.res /link /SUBSYSTEM:WINDOWS
+cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:KerkenezPeripheral.exe main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp resource.res /link /SUBSYSTEM:WINDOWS
+cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:kperipheral.exe cli_main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp /link /SUBSYSTEM:CONSOLE
 ```
-
-This compiles a standalone `KerkenezRazer.exe` with embedded icon resources.
 
 ---
 
-## 🤖 CI / GitHub Actions
+## Contributing Device Telemetry
 
-Automated builds and executable artifacts are produced on every push to the `main` branch via [.github/workflows/build.yml](.github/workflows/build.yml).
+Want additional wireless hardware supported?
+
+1. Capture a clean Wireshark / USBPcap trace filtered on your device's `usb.idVendor` while querying battery in the vendor app.
+2. Export the capture as `.pcapng`.
+3. Open an issue with your exact hardware model, firmware version, and capture.
+
+---
+
+## CI & GitHub Releases
+
+- **CI:** [.github/workflows/build.yml](.github/workflows/build.yml) builds both `KerkenezPeripheral.exe` and `kperipheral.exe` on pushes and PRs to `main` and `dev`.
+- **Releases:** [.github/workflows/release.yml](.github/workflows/release.yml) builds and publishes `KerkenezPeripheral.exe`, `kperipheral.exe`, SHA-256 checksums, and `KerkenezPeripheral.zip` automatically when pushing a `v*` tag.

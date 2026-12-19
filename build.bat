@@ -3,7 +3,7 @@
 set "PATH=%PATH:"=%"
 
 echo =======================================================
-echo Compiling KerkenezRazer (Pure Native Win32)
+echo Compiling KerkenezPeripheral + kperipheral (Native Win32)
 echo =======================================================
 
 set "VCVARS="
@@ -37,17 +37,31 @@ if not defined VCVARS (
 )
 
 call "%VCVARS%"
+
 echo Compiling Windows Resource Icon...
 rc /nologo /fo"%~dp0resource.res" "%~dp0resource.rc"
-cl /nologo /O2 /MT /W3 /DNDEBUG /Fe:"%~dp0KerkenezRazer.exe" "%~dp0main.cpp" "%~dp0resource.res" /link /SUBSYSTEM:WINDOWS
+if errorlevel 1 goto :fail
 
-if errorlevel 1 (
-    echo [ERROR] Compilation failed.
-) else (
-    echo.
-    echo [SUCCESS] KerkenezRazer.exe compiled successfully!
-    del "%~dp0main.obj" 2>nul
-    del "%~dp0resource.res" 2>nul
-)
+echo Compiling KerkenezPeripheral.exe (Tray Daemon)...
+cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:"%~dp0KerkenezPeripheral.exe" ^
+    "%~dp0main.cpp" "%~dp0peripheral_hid.cpp" "%~dp0peripheral_state.cpp" "%~dp0peripheral_ipc.cpp" "%~dp0resource.res" ^
+    /link /SUBSYSTEM:WINDOWS
+if errorlevel 1 goto :fail
 
-pause
+echo Compiling kperipheral.exe (Console CLI)...
+cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:"%~dp0kperipheral.exe" ^
+    "%~dp0cli_main.cpp" "%~dp0peripheral_hid.cpp" "%~dp0peripheral_state.cpp" "%~dp0peripheral_ipc.cpp" ^
+    /link /SUBSYSTEM:CONSOLE
+if errorlevel 1 goto :fail
+
+echo.
+echo [SUCCESS] KerkenezPeripheral.exe and kperipheral.exe compiled successfully!
+del "%~dp0*.obj" 2>nul
+del "%~dp0resource.res" 2>nul
+exit /b 0
+
+:fail
+echo [ERROR] Compilation failed.
+del "%~dp0*.obj" 2>nul
+del "%~dp0resource.res" 2>nul
+exit /b 1

@@ -1,0 +1,178 @@
+#ifndef PERIPHERAL_CORE_H
+#define PERIPHERAL_CORE_H
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+
+#include <windows.h>
+#include <string>
+
+#define APP_VERSION_A "0.2.0"
+#define APP_VERSION_W L"0.2.0"
+
+#define APP_TITLE L"KerkenezPeripheral"
+#define WINDOW_CLASS L"KerkenezPeripheralNativeTrayClass"
+#define RENAME_WINDOW_CLASS L"KerkenezPeripheralRenameClass"
+#define MUTEX_NAME L"KerkenezPeripheral_Native_SingleInstance_Mutex_9876"
+
+#define RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+#define RUN_VALUE_NAME L"KerkenezPeripheral"
+#define LEGACY_RUN_VALUE_RAZER L"KerkenezRazer"
+#define LEGACY_RUN_VALUE_CHARGE L"Razer Charge"
+
+#define RAZER_VID 0x1532
+#define KEYCHRON_VID 0x3434
+#define KEYCHRON_M6_DONGLE_PID 0xD026
+
+#define MAX_TRACKED_DEVICES 32
+#define MAX_CANDIDATE_PATHS 8
+
+#define DEFAULT_REFRESH_INTERVAL_MS 60000
+#define DEFAULT_LOW_ALERT_PCT 15
+#define MIN_LOW_ALERT_PCT 5
+#define MAX_LOW_ALERT_PCT 50
+
+enum ProtocolType {
+    PROTOCOL_RAZER = 0,
+    PROTOCOL_BLE_GATT = 1,
+    PROTOCOL_STANDARD_HID = 2,
+    PROTOCOL_KEYCHRON = 3
+};
+
+enum DeviceType {
+    DEVICE_TYPE_UNKNOWN = 0,
+    DEVICE_TYPE_MOUSE = 1,
+    DEVICE_TYPE_HEADSET = 2,
+    DEVICE_TYPE_KEYBOARD = 3,
+    DEVICE_TYPE_CONTROLLER = 4,
+    DEVICE_TYPE_GENERIC = 5
+};
+
+enum ChargingState {
+    CHARGING_UNKNOWN = -1,
+    CHARGING_DISCHARGING = 0,
+    CHARGING_CHARGING = 1
+};
+
+struct PeripheralDevice {
+    WCHAR persistentId[128];
+    WCHAR containerId[64];
+    WCHAR defaultName[128];
+    WCHAR customName[128];
+    DeviceType type;
+    ProtocolType protocol;
+    USHORT vendorId;
+    USHORT productId;
+    USHORT reportId;
+    USHORT usagePage;
+    USHORT usage;
+    LONG logicalMin;
+    LONG logicalMax;
+    bool isFeatureReport;
+    int currentBattery;
+    int lastBattery;
+    ChargingState chargingState;
+    bool isCached;
+    bool isConnected;
+    bool lowAlertFired;
+    bool isIgnored;
+    WCHAR queryPath[512];
+    WCHAR candidatePaths[MAX_CANDIDATE_PATHS][512];
+    int candidatePathCount;
+};
+
+struct AppConfig {
+    DWORD refreshIntervalMs;
+    int lowAlertPct;
+};
+
+struct StateSnapshotMeta {
+    char updatedAtUtc[40];
+    DWORD daemonPid;
+    bool daemonRunning;
+};
+
+// Shared string & JSON helpers (implemented in peripheral_state.cpp)
+const WCHAR* GetDeviceIconPrefix(DeviceType type);
+const char* GetDeviceTypeString(DeviceType type);
+DeviceType ParseDeviceTypeString(const char* str);
+const char* GetProtocolString(ProtocolType proto);
+ProtocolType ParseProtocolString(const char* str);
+const char* GetChargingString(ChargingState state);
+ChargingState ParseChargingString(const char* str);
+const char* GetDeviceStateString(const PeripheralDevice* dev);
+const WCHAR* GetDeviceDisplayName(const PeripheralDevice* dev);
+const char* GetIntervalLabel(DWORD intervalMs);
+bool IsValidRefreshIntervalMs(DWORD intervalMs);
+
+void EscapeJsonStringW(const WCHAR* src, char* dst, size_t dstMax);
+void EscapeJsonStringA(const char* src, char* dst, size_t dstMax);
+std::string WideToUtf8(const WCHAR* src);
+std::wstring Utf8ToWide(const char* src);
+void FormatUtcIso8601Now(char* outBuf, size_t maxLen);
+
+// HID / BLE discovery & query (implemented in peripheral_hid.cpp)
+void DiscoverAllPeripherals(PeripheralDevice* outDevs, int* outCount, int maxDevs);
+void PollAllPeripherals(PeripheralDevice* tracked, int* trackedCount, int maxDevs);
+
+// State, config, migration, and autostart persistence (implemented in peripheral_state.cpp)
+void SetDataDirOverride(const WCHAR* dir);
+bool GetConfigDirectory(WCHAR* outDir, DWORD maxLen, bool createIfMissing);
+bool GetDevicesFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
+bool GetConfigFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
+bool GetStateFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
+
+bool IsAutoStartEnabled();
+void MigrateLegacyAutoStartIfNeeded(const WCHAR* currentExePath);
+bool SetAutoStartEnabled(bool enable, const WCHAR* exePath);
+
+bool WriteFileAtomicW(const WCHAR* targetPath, const char* data, DWORD byteLen);
+void LoadConfigAndDevices(AppConfig* cfg, PeripheralDevice* devs, int* devCount, int maxDevs);
+bool SaveConfigAndDevices(const AppConfig* cfg, const PeripheralDevice* devs, int devCount);
+
+std::string BuildStateJson(
+    const AppConfig* cfg,
+    const PeripheralDevice* devs,
+    int devCount,
+    DWORD daemonPid,
+    const char* updatedAtUtc,
+    bool includeOkEnvelope,
+    const char* commandName,
+    const char* sourceName,
+    bool daemonRunning
+);
+
+bool SaveStateSnapshot(
+    const AppConfig* cfg,
+    const PeripheralDevice* devs,
+    int devCount,
+    DWORD daemonPid,
+    const char* updatedAtUtc
+);
+
+bool LoadStateSnapshot(
+    AppConfig* cfg,
+    PeripheralDevice* devs,
+    int* devCount,
+    int maxDevs,
+    StateSnapshotMeta* meta
+);
+
+bool ParseStateJson(
+    const char* json,
+    size_t len,
+    AppConfig* cfg,
+    PeripheralDevice* devs,
+    int* devCount,
+    int maxDevs,
+    StateSnapshotMeta* meta
+);
+
+#endif // PERIPHERAL_CORE_H

@@ -1,0 +1,71 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release Tag (e.g. v0.2.0)'
+        required: true
+        default: 'v0.2.0'
+
+jobs:
+  build-and-release:
+    name: Build & Publish Release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile Windows Resource
+        run: rc /nologo /fo resource.res resource.rc
+
+      - name: Compile KerkenezPeripheral & kperipheral
+        run: |
+          New-Item -ItemType Directory -Path ./publish -Force | Out-Null
+          cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:./publish/KerkenezPeripheral.exe main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp resource.res /link /SUBSYSTEM:WINDOWS
+          cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:./publish/kperipheral.exe cli_main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp /link /SUBSYSTEM:CONSOLE
+        shell: pwsh
+
+      - name: Package Release ZIP & SHA-256 Checksums
+        shell: pwsh
+        run: |
+          Compress-Archive -Path ./publish/KerkenezPeripheral.exe, ./publish/kperipheral.exe -DestinationPath ./publish/KerkenezPeripheral.zip -Force
+          $hApp = (Get-FileHash ./publish/KerkenezPeripheral.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path ./publish/KerkenezPeripheral.exe.sha256 -Value "$hApp  KerkenezPeripheral.exe" -NoNewline -Encoding utf8NoBOM
+          $hCli = (Get-FileHash ./publish/kperipheral.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path ./publish/kperipheral.exe.sha256 -Value "$hCli  kperipheral.exe" -NoNewline -Encoding utf8NoBOM
+
+      - name: Determine Prerelease Status
+        id: check_pre
+        shell: pwsh
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $isPre = $tag.Contains("alpha") -or $tag.Contains("beta") -or $tag.Contains("rc")
+          "is_prerelease=$($isPre.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "release_tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Create GitHub Release & Upload Binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.check_pre.outputs.release_tag }}
+          files: |
+            ./publish/KerkenezPeripheral.zip
+            ./publish/KerkenezPeripheral.exe
+            ./publish/KerkenezPeripheral.exe.sha256
+            ./publish/kperipheral.exe
+            ./publish/kperipheral.exe.sha256
+          name: Release ${{ steps.check_pre.outputs.release_tag }}
+          draft: false
+          prerelease: ${{ steps.check_pre.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

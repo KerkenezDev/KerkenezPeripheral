@@ -1,10 +1,10 @@
-name: Build KerkenezRazer
+name: Build KerkenezPeripheral
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "dev" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "dev" ]
   workflow_dispatch:
 
 jobs:
@@ -21,11 +21,16 @@ jobs:
       - name: Compile Windows Resource
         run: rc /nologo /fo resource.res resource.rc
 
-      - name: Compile KerkenezRazer
-        run: cl /nologo /O2 /MT /W3 /DNDEBUG /Fe:KerkenezRazer.exe main.cpp resource.res /link /SUBSYSTEM:WINDOWS
+      - name: Compile KerkenezPeripheral (Tray Daemon)
+        run: cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:KerkenezPeripheral.exe main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp resource.res /link /SUBSYSTEM:WINDOWS
 
-      - name: Upload Executable Artifact
+      - name: Compile kperipheral (Console CLI)
+        run: cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:kperipheral.exe cli_main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp /link /SUBSYSTEM:CONSOLE
+
+      - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: KerkenezRazer
-          path: KerkenezRazer.exe
+          name: KerkenezPeripheral
+          path: |
+            KerkenezPeripheral.exe
+            kperipheral.exe
