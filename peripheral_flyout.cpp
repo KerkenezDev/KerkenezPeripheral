@@ -111,13 +111,94 @@ static bool ReadHkcuDword(const WCHAR* subKey, const WCHAR* valueName, DWORD* ou
     return false;
 }
 
-static FlyoutTheme ResolveTheme() {
+static inline float ClampF(float v, float lo, float hi) { return (v < lo) ? lo : (v > hi ? hi : v); }
+static inline int ClampI(int v, int lo, int hi) { return (v < lo) ? lo : (v > hi ? hi : v); }
+
+struct BackdropSample {
+    bool valid = false;
+    float avgLum = 0.5f;
+    float brightRatio = 0.0f;
+    float darkRatio = 0.0f;
+};
+
+static BackdropSample SampleBackdrop(int screenX, int screenY, int w, int h) {
+    BackdropSample out = {};
+    if (w <= 0 || h <= 0) return out;
+    HDC hScreen = GetDC(NULL);
+    if (!hScreen) return out;
+    HDC hMemDc = CreateCompatibleDC(hScreen);
+    if (!hMemDc) {
+        ReleaseDC(NULL, hScreen);
+        return out;
+    }
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = 32;
+    bmi.bmiHeader.biHeight = -32;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* pBits = NULL;
+    HBITMAP hBmp = CreateDIBSection(hMemDc, &bmi, DIB_RGB_COLORS, &pBits, NULL, 0);
+    if (hBmp && pBits) {
+        HBITMAP hOld = (HBITMAP)SelectObject(hMemDc, hBmp);
+        SetStretchBltMode(hMemDc, HALFTONE);
+        SetBrushOrgEx(hMemDc, 0, 0, NULL);
+        if (StretchBlt(hMemDc, 0, 0, 32, 32, hScreen, screenX, screenY, w, h, SRCCOPY)) {
+            const DWORD* px = (const DWORD*)pBits;
+            float sumLum = 0.0f;
+            int brightCount = 0, darkCount = 0;
+            for (int i = 0; i < 32 * 32; i++) {
+                DWORD c = px[i];
+                BYTE b = (BYTE)(c & 0xFF);
+                BYTE g = (BYTE)((c >> 8) & 0xFF);
+                BYTE r = (BYTE)((c >> 16) & 0xFF);
+                float lum = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255.0f;
+                sumLum += lum;
+                if (lum > 0.55f) brightCount++;
+                else if (lum < 0.45f) darkCount++;
+            }
+            out.valid = true;
+            out.avgLum = sumLum / 1024.0f;
+            out.brightRatio = brightCount / 1024.0f;
+            out.darkRatio = darkCount / 1024.0f;
+        }
+        SelectObject(hMemDc, hOld);
+    }
+    if (hBmp) DeleteObject(hBmp);
+    DeleteDC(hMemDc);
+    ReleaseDC(NULL, hScreen);
+    return out;
+}
+
+static FlyoutTheme ResolveTheme(ThemeMode mode, const BackdropSample& bg) {
     DWORD val = 0;
     bool isLight = false;
-    if (ReadHkcuDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme", &val))
-        isLight = (val != 0);
-    else if (ReadHkcuDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", &val))
-        isLight = (val != 0);
+    if (mode == THEME_LIGHT) {
+        isLight = true;
+    } else if (mode == THEME_DARK) {
+        isLight = false;
+    } else {
+        if (ReadHkcuDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme", &val))
+            isLight = (val != 0);
+        else if (ReadHkcuDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", &val))
+            isLight = (val != 0);
+    }
+
+    float oppWeight = 0.0f;
+    if (bg.valid) {
+        if (!isLight) {
+            float wAvg = ClampF((bg.avgLum - 0.30f) / 0.55f, 0.0f, 1.0f);
+            float wRatio = ClampF((bg.brightRatio - 0.20f) / 0.55f, 0.0f, 1.0f);
+            oppWeight = std::max(wAvg, wRatio);
+        } else {
+            float wAvg = ClampF((0.70f - bg.avgLum) / 0.55f, 0.0f, 1.0f);
+            float wRatio = ClampF((bg.darkRatio - 0.20f) / 0.55f, 0.0f, 1.0f);
+            oppWeight = std::max(wAvg, wRatio);
+        }
+    }
 
     bool enableTransp = true;
     if (ReadHkcuDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"EnableTransparency", &val))
@@ -137,13 +218,14 @@ static FlyoutTheme ResolveTheme() {
     if (isLight) {
         Rgba8 acc = hasAccent ? rawAccent : Rgba8::Rgb(0, 95, 184);
         if (acc.Luminance() > 0.42f) acc = acc.Lerp(Rgba8::Rgb(0, 40, 92), 0.38f);
-        t.acrylicGradientAbgr = 0xB0FCF9F8;
+        BYTE acAlpha = (BYTE)lroundf(178.0f + oppWeight * 52.0f);
+        t.acrylicGradientAbgr = ((DWORD)acAlpha << 24) | 0x00FCF9F8u;
         t.bgBase = Rgba8::Rgba(246, 246, 248, 255);
-        t.cardBg = Rgba8::Rgba(255, 255, 255, 130);
+        t.cardBg = Rgba8::Rgba(255, 255, 255, (BYTE)lroundf(138.0f + oppWeight * 62.0f));
         t.rowHover = Rgba8::Rgba(0, 0, 0, 12);
-        t.segmentTrack = Rgba8::Rgba(0, 0, 0, 14);
+        t.segmentTrack = Rgba8::Rgba(0, 0, 0, (BYTE)lroundf(14.0f + oppWeight * 8.0f));
         t.segmentSelectedBorder = Rgba8::Rgba(0, 0, 0, 32);
-        t.divider = Rgba8::Rgba(0, 0, 0, 20);
+        t.divider = Rgba8::Rgba(0, 0, 0, (BYTE)lroundf(22.0f + oppWeight * 12.0f));
         t.switchOffBg = Rgba8::Rgba(0, 0, 0, 22);
         t.switchOffBorder = Rgba8::Rgba(0, 0, 0, 56);
         t.switchKnob = Rgba8::Rgb(255, 255, 255);
@@ -160,7 +242,7 @@ static FlyoutTheme ResolveTheme() {
         t.topSheen = Rgba8::Rgba(255, 255, 255, 150);
         t.textPrimary = Rgba8::Rgb(24, 26, 34);
         t.textSecondary = Rgba8::Rgb(84, 91, 107);
-        t.textMuted = Rgba8::Rgb(116, 123, 140);
+        t.textMuted = Rgba8::Rgb(116, 123, 140).Lerp(Rgba8::Rgb(84, 91, 107), oppWeight * 0.35f);
         t.statusGood = Rgba8::Rgb(16, 148, 86);
         t.statusWarn = Rgba8::Rgb(198, 128, 0);
         t.statusAlert = Rgba8::Rgb(216, 52, 62);
@@ -168,13 +250,14 @@ static FlyoutTheme ResolveTheme() {
     } else {
         Rgba8 acc = hasAccent ? rawAccent : Rgba8::Rgb(118, 168, 255);
         if (acc.Luminance() < 0.42f) acc = acc.Lerp(Rgba8::Rgb(166, 217, 255), 0.45f);
-        t.acrylicGradientAbgr = 0x80000000;
+        BYTE acAlpha = (BYTE)lroundf(128.0f + oppWeight * 86.0f);
+        t.acrylicGradientAbgr = ((DWORD)acAlpha << 24) | 0x00000000u;
         t.bgBase = Rgba8::Rgba(14, 14, 16, 255);
-        t.cardBg = Rgba8::Rgba(255, 255, 255, 12);
+        t.cardBg = Rgba8::Rgba(255, 255, 255, (BYTE)lroundf(12.0f + oppWeight * 10.0f));
         t.rowHover = Rgba8::Rgba(255, 255, 255, 20);
-        t.segmentTrack = Rgba8::Rgba(0, 0, 0, 72);
+        t.segmentTrack = Rgba8::Rgba(0, 0, 0, (BYTE)lroundf(72.0f + oppWeight * 36.0f));
         t.segmentSelectedBorder = Rgba8::Rgba(255, 255, 255, 44);
-        t.divider = Rgba8::Rgba(255, 255, 255, 26);
+        t.divider = Rgba8::Rgba(255, 255, 255, (BYTE)lroundf(26.0f + oppWeight * 12.0f));
         t.switchOffBg = Rgba8::Rgba(255, 255, 255, 20);
         t.switchOffBorder = Rgba8::Rgba(255, 255, 255, 62);
         t.switchKnob = Rgba8::Rgb(243, 245, 250);
@@ -191,7 +274,7 @@ static FlyoutTheme ResolveTheme() {
         t.topSheen = Rgba8::Rgba(255, 255, 255, 26);
         t.textPrimary = Rgba8::Rgb(243, 245, 250);
         t.textSecondary = Rgba8::Rgb(178, 184, 200);
-        t.textMuted = Rgba8::Rgb(133, 140, 160);
+        t.textMuted = Rgba8::Rgb(133, 140, 160).Lerp(Rgba8::Rgb(178, 184, 200), oppWeight * 0.25f);
         t.statusGood = Rgba8::Rgb(62, 204, 138);
         t.statusWarn = Rgba8::Rgb(255, 192, 48);
         t.statusAlert = Rgba8::Rgb(235, 78, 88);
@@ -237,9 +320,6 @@ struct DibSurface {
         dc = NULL; bmp = NULL; oldBmp = NULL; bits = NULL; w = 0; h = 0;
     }
 };
-
-static inline float ClampF(float v, float lo, float hi) { return (v < lo) ? lo : (v > hi ? hi : v); }
-static inline int ClampI(int v, int lo, int hi) { return (v < lo) ? lo : (v > hi ? hi : v); }
 
 static inline DWORD PackPremul(BYTE r, BYTE g, BYTE b, BYTE a) {
     if (a == 255) return (255u << 24) | ((DWORD)r << 16) | ((DWORD)g << 8) | b;
@@ -427,7 +507,8 @@ public:
             StrokeRoundedRect(rect, r, 1.0f, t.switchOffBorder);
         }
         float knobR = rect.h * 0.5f - 2.4f;
-        FillCircle(isOn ? rect.Right() - r : rect.x + r, rect.y + r, knobR, isOn ? t.textPrimary : t.switchKnob);
+        Rgba8 knobCol = t.isLight ? (isOn ? Rgba8::Rgb(255, 255, 255) : Rgba8::Rgb(92, 98, 114)) : (isOn ? t.textPrimary : t.switchKnob);
+        FillCircle(isOn ? rect.Right() - r : rect.x + r, rect.y + r, knobR, knobCol);
     }
 
     void DrawRevealHover(TrayRect rect, float radius, float cursorX, float cursorY, bool inside, bool hovered, const FlyoutTheme& t, int dpi) {
@@ -544,7 +625,7 @@ enum HitKind {
     HIT_CLEAR_DEVICES, HIT_HIDDEN_BAR, HIT_DEVICE_ROW,
     HIT_DEV_RENAME, HIT_DEV_IGNORE, HIT_DEV_HIDE, HIT_DEV_HIDE_CONFIRM, HIT_DEV_HIDE_CANCEL,
     HIT_RENAME_INPUT, HIT_RENAME_SAVE, HIT_RENAME_RESET, HIT_RENAME_CANCEL,
-    HIT_CLI_ACTION, HIT_INTERVAL_SEG, HIT_LOW_MINUS, HIT_LOW_PLUS,
+    HIT_CLI_ACTION, HIT_THEME_SEG, HIT_INTERVAL_SEG, HIT_LOW_MINUS, HIT_LOW_PLUS,
     HIT_AUTOSTART_TOGGLE, HIT_OPEN_CONFIG, HIT_HIDDEN_HEADER, HIT_UNHIDE_BTN
 };
 struct HitRegion { HitKind kind; TrayRect bounds; int index; std::wstring devId; };
@@ -560,11 +641,12 @@ static HWND g_flyoutHwnd = NULL;
 struct FlyoutApp {
     HWND hwnd = NULL;
     HMODULE hDwmapi = NULL;
-    AppConfig config = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT };
+    AppConfig config = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT, THEME_SYSTEM };
     bool autoStart = false;
     PeripheralDevice devices[MAX_TRACKED_DEVICES] = {};
     int deviceCount = 0;
 
+    BackdropSample backdropSample = {};
     FlyoutTheme theme = {};
     bool acrylicActive = false;
     int dpi = 96, widthPx = 0, heightPx = 0;
@@ -961,7 +1043,7 @@ struct FlyoutApp {
         int cliH = (cliStatusMsg[0] != L'\0') ? S(62) : S(50);
         int hListH = hiddenDevs.empty() ? S(30) : ((int)hiddenDevs.size() * S(34) + S(8));
         int hDropH = (int)lroundf(hListH * hiddenExpandAnim);
-        int totalH = cliH + S(6) + S(52) + S(6) + S(40) + S(6) + S(40) + S(6) + S(36) + S(6) + (S(38) + hDropH) + S(10);
+        int totalH = cliH + S(6) + S(52) + S(6) + S(52) + S(6) + S(40) + S(6) + S(40) + S(6) + S(36) + S(6) + (S(38) + hDropH) + S(10);
 
         settingsMaxScrollPx = (float)std::max(0, totalH - vp.h);
         settingsTargetScrollPx = ClampF(settingsTargetScrollPx, 0.0f, settingsMaxScrollPx);
@@ -1004,7 +1086,30 @@ struct FlyoutApp {
             curY += cliH + S(6);
         }
 
-        // 2. Refresh Interval
+        // 2. Theme
+        {
+            TrayRect c = { cardX, curY, cardW, S(52) };
+            canvas.FillRoundedRect(c, (float)S(8), theme.cardBg);
+            canvas.StrokeRoundedRect(c, (float)S(8), 1.0f, theme.divider);
+            canvas.DrawText(L"Theme", fonts.body, theme.textPrimary, { c.x + S(10), c.y + S(5), c.w - S(20), S(18) }, DT_LEFT);
+            TrayRect tr = { c.x + S(10), c.y + S(25), c.w - S(20), S(21) };
+            canvas.FillRoundedRect(tr, (float)S(5), theme.segmentTrack);
+            static const WCHAR* labels[3] = { L"System", L"Dark", L"Light" };
+            int sw = tr.w / 3;
+            for (int i = 0; i < 3; i++) {
+                int sx = tr.x + i * sw + S(2);
+                int sRight = (i == 2) ? (tr.Right() - S(2)) : (tr.x + (i + 1) * sw - S(2));
+                TrayRect sr = { sx, tr.y + S(2), sRight - sx, tr.h - S(4) };
+                bool act = ((int)config.themeMode == i);
+                if (act) canvas.FillGlassPill(sr, (float)S(4), theme.glassBtnTint, theme.glassBtnEdgeAlpha, theme.glassBtnCenterAlpha, theme.segmentSelectedBorder, theme.topSheen);
+                else if (IsHovered(HIT_THEME_SEG, i)) canvas.FillRoundedRect(sr, (float)S(4), theme.rowHover);
+                canvas.DrawText(labels[i], fonts.micro, act ? theme.textPrimary : theme.textSecondary, sr, DT_CENTER);
+                if (sr.Bottom() >= vp.y && sr.y <= vp.Bottom()) AddHit(HIT_THEME_SEG, sr, i);
+            }
+            curY += S(52) + S(6);
+        }
+
+        // 3. Refresh Interval
         {
             TrayRect c = { cardX, curY, cardW, S(52) };
             canvas.FillRoundedRect(c, (float)S(8), theme.cardBg);
@@ -1146,8 +1251,9 @@ struct FlyoutApp {
         canvas.DrawVLine(rCls.x, nav.y + S(7), nav.Bottom() - S(7), theme.divider);
         float eased = 1.0f - (1.0f - closeHoverAnim) * (1.0f - closeHoverAnim);
         if (eased > 0.005f) canvas.FillRect(rCls, Rgba8::Rgba(214, 42, 54, (BYTE)lroundf(eased * 224.0f)));
-        canvas.DrawCross(rCls.x + rCls.w * 0.5f, rCls.y + rCls.h * 0.5f, (float)S(5), (float)std::max(1.2f, S(2) * 0.72f),
-            Rgba8::Rgba(255, 255, 255, (BYTE)lroundf(210.0f + eased * 45.0f)));
+        Rgba8 crossIdle = theme.isLight ? theme.textPrimary.WithAlpha(210) : Rgba8::Rgba(255, 255, 255, 210);
+        Rgba8 crossCol = crossIdle.Lerp(Rgba8::Rgba(255, 255, 255, 255), eased);
+        canvas.DrawCross(rCls.x + rCls.w * 0.5f, rCls.y + rCls.h * 0.5f, (float)S(5), (float)std::max(1.2f, S(2) * 0.72f), crossCol);
         AddHit(HIT_BOTTOM_CLOSE, rCls);
     }
 
@@ -1202,6 +1308,7 @@ struct FlyoutApp {
         LoadConfigAndDevices(&tmpCfg, tmpDevs, &tmpCount, MAX_TRACKED_DEVICES);
         tmpCfg.refreshIntervalMs = config.refreshIntervalMs;
         tmpCfg.lowAlertPct = config.lowAlertPct;
+        tmpCfg.themeMode = config.themeMode;
         SaveConfigAndDevices(&tmpCfg, tmpDevs, tmpCount);
         SendDaemonCmd("CONFIG_RELOAD", 2000);
     }
@@ -1278,6 +1385,16 @@ struct FlyoutApp {
                 renameMode = false; RenderAndInvalidate(); break;
             case HIT_CLI_ACTION:
                 StartCliInstallAsync(); break;
+            case HIT_THEME_SEG: {
+                if (h->index >= 0 && h->index <= 2) {
+                    config.themeMode = (ThemeMode)h->index;
+                    theme = ResolveTheme(config.themeMode, backdropSample);
+                    ApplyAcrylicFrame();
+                    SaveConfigAndReload();
+                    RenderAndInvalidate();
+                }
+                break;
+            }
             case HIT_INTERVAL_SEG: {
                 static const DWORD vals[4] = { 60000, 120000, 300000, 600000 };
                 if (h->index >= 0 && h->index < 4) {
@@ -1487,7 +1604,6 @@ int RunFlyoutProcess(HINSTANCE hInstance, int anchorX, int anchorY) {
     RegisterClassExW(&wc);
 
     FlyoutApp app;
-    app.theme = ResolveTheme();
     app.RefreshData();
     g_app = &app;
 
@@ -1516,6 +1632,9 @@ int RunFlyoutProcess(HINSTANCE hInstance, int anchorX, int anchorY) {
     int minY = mi.rcWork.top + margin, maxY = mi.rcWork.bottom - margin - app.heightPx;
     int x = ClampI(anchorX - app.widthPx / 2, minX, std::max(minX, maxX));
     int y = (anchorY - margin - app.heightPx >= minY) ? (anchorY - margin - app.heightPx) : ClampI(anchorY + margin, minY, std::max(minY, maxY));
+
+    app.backdropSample = SampleBackdrop(x, y, app.widthPx, app.heightPx);
+    app.theme = ResolveTheme(app.config.themeMode, app.backdropSample);
 
     app.hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,

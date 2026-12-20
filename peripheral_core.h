@@ -14,8 +14,8 @@
 #include <windows.h>
 #include <string>
 
-#define APP_VERSION_A "0.4.1"
-#define APP_VERSION_W L"0.4.1"
+#define APP_VERSION_A "0.5.0"
+#define APP_VERSION_W L"0.5.0"
 
 #define APP_TITLE L"KerkenezPeripheral"
 #define WINDOW_CLASS L"KerkenezPeripheralNativeTrayClass"
@@ -90,9 +90,16 @@ struct PeripheralDevice {
     int candidatePathCount;
 };
 
+enum ThemeMode {
+    THEME_SYSTEM = 0,
+    THEME_DARK   = 1,
+    THEME_LIGHT  = 2
+};
+
 struct AppConfig {
     DWORD refreshIntervalMs;
     int lowAlertPct;
+    ThemeMode themeMode;
 };
 
 struct StateSnapshotMeta {
@@ -113,6 +120,8 @@ const char* GetDeviceStateString(const PeripheralDevice* dev);
 const WCHAR* GetDeviceDisplayName(const PeripheralDevice* dev);
 const char* GetIntervalLabel(DWORD intervalMs);
 bool IsValidRefreshIntervalMs(DWORD intervalMs);
+const char* GetThemeModeString(ThemeMode mode);
+ThemeMode ParseThemeModeString(const char* str);
 
 void EscapeJsonStringW(const WCHAR* src, char* dst, size_t dstMax);
 void EscapeJsonStringA(const char* src, char* dst, size_t dstMax);

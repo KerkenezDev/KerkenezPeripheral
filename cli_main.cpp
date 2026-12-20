@@ -41,6 +41,8 @@ struct GlobalOptions {
     bool autoStartVal = false;
     bool hasLowAlert = false;
     int lowAlertVal = 0;
+    bool hasTheme = false;
+    ThemeMode themeVal = THEME_SYSTEM;
 
     std::vector<std::string> positional;
 };
@@ -171,6 +173,19 @@ static bool ParseArgs(int argc, char* argv[], GlobalOptions* opts, std::string* 
             }
             opts->hasLowAlert = true;
             opts->lowAlertVal = (int)v;
+            continue;
+        }
+        if (strcmp(arg, "--theme") == 0) {
+            if (i + 1 >= argc) { *outErr = "Missing value for --theme."; return false; }
+            const char* v = argv[++i];
+            if (_stricmp(v, "system") == 0) opts->themeVal = THEME_SYSTEM;
+            else if (_stricmp(v, "dark") == 0) opts->themeVal = THEME_DARK;
+            else if (_stricmp(v, "light") == 0) opts->themeVal = THEME_LIGHT;
+            else {
+                *outErr = "Invalid --theme value. Use system, dark, or light.";
+                return false;
+            }
+            opts->hasTheme = true;
             continue;
         }
 
@@ -889,11 +904,12 @@ static int HandleConfig(const GlobalOptions& opts) {
             sprintf_s(out, sizeof(out),
                 "{\"ok\":true,\"cli\":\"kperipheral\",\"command\":\"config_get\","
                 "\"refresh_interval_ms\":%lu,\"refresh_interval\":\"%s\","
-                "\"autostart\":%s,\"low_alert_pct\":%d,\"data_dir\":\"%s\"}\n",
+                "\"autostart\":%s,\"low_alert_pct\":%d,\"theme\":\"%s\",\"data_dir\":\"%s\"}\n",
                 cfg.refreshIntervalMs,
                 GetIntervalLabel(cfg.refreshIntervalMs),
                 autoStart ? "true" : "false",
                 cfg.lowAlertPct,
+                GetThemeModeString(cfg.themeMode),
                 escDir
             );
             WriteUtf8Out(out);
@@ -902,19 +918,21 @@ static int HandleConfig(const GlobalOptions& opts) {
             printf("Refresh Interval : %s (%lu ms)\n", GetIntervalLabel(cfg.refreshIntervalMs), cfg.refreshIntervalMs);
             printf("Start w/ Windows : %s\n", autoStart ? "on" : "off");
             printf("Low Alert Pct    : %d%%\n", cfg.lowAlertPct);
+            printf("Theme            : %s\n", GetThemeModeString(cfg.themeMode));
             printf("Data Directory   : %s\n", dirUtf8.c_str());
         }
         return EXIT_OK;
     }
 
     if (sub == "set") {
-        if (!opts.hasInterval && !opts.hasAutoStart && !opts.hasLowAlert) {
+        if (!opts.hasInterval && !opts.hasAutoStart && !opts.hasLowAlert && !opts.hasTheme) {
             return EmitError(opts, EXIT_INVALID_ARGS, "INVALID_ARGS",
-                "Specify at least one setting: --interval, --autostart, or --low-alert.", NULL);
+                "Specify at least one setting: --interval, --autostart, --low-alert, or --theme.", NULL);
         }
 
         if (opts.hasInterval) cfg.refreshIntervalMs = opts.intervalMs;
         if (opts.hasLowAlert) cfg.lowAlertPct = opts.lowAlertVal;
+        if (opts.hasTheme) cfg.themeMode = opts.themeVal;
 
         if (opts.hasAutoStart) {
             WCHAR daemonExe[MAX_PATH] = {0};
@@ -947,19 +965,21 @@ static int HandleConfig(const GlobalOptions& opts) {
             sprintf_s(out, sizeof(out),
                 "{\"ok\":true,\"cli\":\"kperipheral\",\"command\":\"config_set\","
                 "\"refresh_interval_ms\":%lu,\"refresh_interval\":\"%s\","
-                "\"autostart\":%s,\"low_alert_pct\":%d,\"daemon_reloaded\":%s}\n",
+                "\"autostart\":%s,\"low_alert_pct\":%d,\"theme\":\"%s\",\"daemon_reloaded\":%s}\n",
                 cfg.refreshIntervalMs,
                 GetIntervalLabel(cfg.refreshIntervalMs),
                 autoStart ? "true" : "false",
                 cfg.lowAlertPct,
+                GetThemeModeString(cfg.themeMode),
                 reloaded ? "true" : "false"
             );
             WriteUtf8Out(out);
         } else {
-            printf("Configuration updated (interval=%s, autostart=%s, low_alert=%d%%, daemon_reloaded=%s).\n",
+            printf("Configuration updated (interval=%s, autostart=%s, low_alert=%d%%, theme=%s, daemon_reloaded=%s).\n",
                 GetIntervalLabel(cfg.refreshIntervalMs),
                 autoStart ? "on" : "off",
                 cfg.lowAlertPct,
+                GetThemeModeString(cfg.themeMode),
                 reloaded ? "yes" : "no");
         }
         return EXIT_OK;

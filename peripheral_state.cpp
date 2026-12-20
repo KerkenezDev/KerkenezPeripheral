@@ -370,6 +370,21 @@ bool IsValidRefreshIntervalMs(DWORD intervalMs) {
     return (intervalMs == 60000 || intervalMs == 120000 || intervalMs == 300000 || intervalMs == 600000);
 }
 
+const char* GetThemeModeString(ThemeMode mode) {
+    switch (mode) {
+        case THEME_DARK:  return "dark";
+        case THEME_LIGHT: return "light";
+        default:          return "system";
+    }
+}
+
+ThemeMode ParseThemeModeString(const char* str) {
+    if (!str) return THEME_SYSTEM;
+    if (_stricmp(str, "dark") == 0) return THEME_DARK;
+    if (_stricmp(str, "light") == 0) return THEME_LIGHT;
+    return THEME_SYSTEM;
+}
+
 std::string WideToUtf8(const WCHAR* src) {
     if (!src || src[0] == L'\0') return std::string();
     int needed = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
@@ -660,6 +675,7 @@ static void ParseDevicesFromJson(const char* buf, size_t bufLen, PeripheralDevic
 void LoadConfigAndDevices(AppConfig* cfg, PeripheralDevice* devs, int* devCount, int maxDevs) {
     cfg->refreshIntervalMs = DEFAULT_REFRESH_INTERVAL_MS;
     cfg->lowAlertPct = DEFAULT_LOW_ALERT_PCT;
+    cfg->themeMode = THEME_SYSTEM;
     *devCount = 0;
 
     WCHAR cfgPath[MAX_PATH];
@@ -677,6 +693,10 @@ void LoadConfigAndDevices(AppConfig* cfg, PeripheralDevice* devs, int* devCount,
             int lowPct = 0;
             if (ExtractJsonInt(start, end, "LowBatteryAlertPct", &lowPct) && lowPct >= MIN_LOW_ALERT_PCT && lowPct <= MAX_LOW_ALERT_PCT) {
                 cfg->lowAlertPct = lowPct;
+            }
+            char themeStr[32] = {0};
+            if (ExtractJsonStringA(start, end, "Theme", themeStr, sizeof(themeStr))) {
+                cfg->themeMode = ParseThemeModeString(themeStr);
             }
             ParseDevicesFromJson(start, content.size(), devs, devCount, maxDevs, false);
         }
@@ -766,6 +786,7 @@ bool SaveConfigAndDevices(const AppConfig* cfg, const PeripheralDevice* devs, in
         "{\n"
         "  \"RefreshIntervalMs\": %lu,\n"
         "  \"LowBatteryAlertPct\": %d,\n"
+        "  \"Theme\": \"%s\",\n"
         "  \"LastMouseBattery\": %d,\n"
         "  \"LastHeadsetBattery\": %d,\n"
         "  \"LastKeyboardBattery\": %d,\n"
@@ -773,6 +794,7 @@ bool SaveConfigAndDevices(const AppConfig* cfg, const PeripheralDevice* devs, in
         "  \"devices\": [\n",
         cfg->refreshIntervalMs,
         cfg->lowAlertPct,
+        GetThemeModeString(cfg->themeMode),
         firstMouseBattery,
         firstHeadsetBattery,
         firstKeyboardBattery,
@@ -836,7 +858,7 @@ std::string BuildStateJson(
         sprintf_s(hdr, sizeof(hdr),
             "{\"ok\":true,\"cli\":\"kperipheral\",\"command\":\"%s\",\"source\":\"%s\","
             "\"schema_version\":1,\"daemon_running\":%s,\"daemon_pid\":%lu,"
-            "\"updated_at\":\"%s\",\"refresh_interval_ms\":%lu,\"low_alert_pct\":%d,"
+            "\"updated_at\":\"%s\",\"refresh_interval_ms\":%lu,\"low_alert_pct\":%d,\"theme\":\"%s\","
             "\"device_count\":%d,\"devices\":[",
             commandName ? commandName : "status",
             sourceName ? sourceName : "ipc",
@@ -845,16 +867,18 @@ std::string BuildStateJson(
             escUpdated,
             cfg->refreshIntervalMs,
             cfg->lowAlertPct,
+            GetThemeModeString(cfg->themeMode),
             devCount
         );
     } else {
         sprintf_s(hdr, sizeof(hdr),
             "{\"schema_version\":1,\"updated_at\":\"%s\",\"daemon_pid\":%lu,"
-            "\"refresh_interval_ms\":%lu,\"low_alert_pct\":%d,\"devices\":[",
+            "\"refresh_interval_ms\":%lu,\"low_alert_pct\":%d,\"theme\":\"%s\",\"devices\":[",
             escUpdated,
             daemonPid,
             cfg->refreshIntervalMs,
-            cfg->lowAlertPct
+            cfg->lowAlertPct,
+            GetThemeModeString(cfg->themeMode)
         );
     }
     out += hdr;
@@ -949,6 +973,10 @@ bool ParseStateJson(
     int lowPct = 0;
     if (ExtractJsonInt(start, end, "low_alert_pct", &lowPct) && lowPct >= MIN_LOW_ALERT_PCT && lowPct <= MAX_LOW_ALERT_PCT) {
         cfg->lowAlertPct = lowPct;
+    }
+    char themeStr[32] = {0};
+    if (ExtractJsonStringA(start, end, "theme", themeStr, sizeof(themeStr))) {
+        cfg->themeMode = ParseThemeModeString(themeStr);
     }
 
     *devCount = 0;

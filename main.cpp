@@ -33,7 +33,7 @@ static UINT g_wmTaskbarCreated = 0;
 static ULONGLONG g_lastFlyoutDismissTick = 0;
 
 static CRITICAL_SECTION g_deviceLock;
-static AppConfig g_config = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT };
+static AppConfig g_config = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT, THEME_SYSTEM };
 static PeripheralDevice g_devices[MAX_TRACKED_DEVICES];
 static int g_deviceCount = 0;
 static char g_lastUpdatedUtc[40] = {0};
@@ -280,7 +280,7 @@ static std::string OnIpcRefresh(void* ctx) {
 
 static std::string OnIpcConfigReload(void* ctx) {
     (void)ctx;
-    AppConfig loadedCfg = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT };
+    AppConfig loadedCfg = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT, THEME_SYSTEM };
     PeripheralDevice dummyDevs[MAX_TRACKED_DEVICES];
     int dummyCount = 0;
     LoadConfigAndDevices(&loadedCfg, dummyDevs, &dummyCount, MAX_TRACKED_DEVICES);
@@ -288,6 +288,7 @@ static std::string OnIpcConfigReload(void* ctx) {
     EnterCriticalSection(&g_deviceLock);
     g_config.refreshIntervalMs = loadedCfg.refreshIntervalMs;
     g_config.lowAlertPct = loadedCfg.lowAlertPct;
+    g_config.themeMode = loadedCfg.themeMode;
     SaveStateSnapshot(&g_config, g_devices, g_deviceCount, GetCurrentProcessId(), g_lastUpdatedUtc);
     LeaveCriticalSection(&g_deviceLock);
 
