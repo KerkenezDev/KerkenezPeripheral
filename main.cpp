@@ -30,7 +30,7 @@ static int g_currentIconIdx = -1;
 static volatile LONG g_isRefreshing = 0;
 static HANDLE g_refreshDoneEvent = NULL;
 static UINT g_wmTaskbarCreated = 0;
-static HMODULE g_hWpdMod = NULL;
+static ULONGLONG g_lastFlyoutDismissTick = 0;
 
 static CRITICAL_SECTION g_deviceLock;
 static AppConfig g_config = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT };
@@ -58,21 +58,22 @@ static void PreloadWpdIcons(HINSTANCE hInstance) {
         g_hIcons[i] = hApp;
     }
 
-    g_hWpdMod = LoadLibraryW(L"wpdshext.dll");
+    HMODULE hWpd = LoadLibraryExW(L"wpdshext.dll", NULL, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
     int cx = GetSystemMetrics(SM_CXSMICON);
     int cy = GetSystemMetrics(SM_CYSMICON);
     if (cx <= 0) cx = 16;
     if (cy <= 0) cy = 16;
 
-    if (g_hWpdMod) {
-        HICON h0 = (HICON)LoadImageW(g_hWpdMod, MAKEINTRESOURCEW(WPD_BATTERY_0_25), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
-        HICON h1 = (HICON)LoadImageW(g_hWpdMod, MAKEINTRESOURCEW(WPD_BATTERY_25_50), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
-        HICON h2 = (HICON)LoadImageW(g_hWpdMod, MAKEINTRESOURCEW(WPD_BATTERY_50_75), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
-        HICON h3 = (HICON)LoadImageW(g_hWpdMod, MAKEINTRESOURCEW(WPD_BATTERY_75_100), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (hWpd) {
+        HICON h0 = (HICON)LoadImageW(hWpd, MAKEINTRESOURCEW(WPD_BATTERY_0_25), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+        HICON h1 = (HICON)LoadImageW(hWpd, MAKEINTRESOURCEW(WPD_BATTERY_25_50), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+        HICON h2 = (HICON)LoadImageW(hWpd, MAKEINTRESOURCEW(WPD_BATTERY_50_75), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+        HICON h3 = (HICON)LoadImageW(hWpd, MAKEINTRESOURCEW(WPD_BATTERY_75_100), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
         if (h0) g_hIcons[0] = h0;
         if (h1) g_hIcons[1] = h1;
         if (h2) g_hIcons[2] = h2;
         if (h3) g_hIcons[3] = h3;
+        FreeLibrary(hWpd);
     }
 }
 
@@ -296,60 +297,24 @@ static std::string OnIpcConfigReload(void* ctx) {
     return "{\"ok\":true}";
 }
 
-static void OnIpcStop(void* ctx) {
+static void OnIpcRename(void* ctx, const char* idUtf8, const char* nameUtf8) {
     (void)ctx;
-    if (g_hWnd) {
-        PostMessageW(g_hWnd, WM_CLOSE, 0, 0);
-    }
-}
+    if (!idUtf8 || !idUtf8[0]) return;
+    std::wstring persistentId = Utf8ToWide(idUtf8);
+    std::wstring rawName = nameUtf8 ? Utf8ToWide(nameUtf8) : L"";
 
-// ===== Flyout UI Callbacks =====
-
-static void OnFlyoutGetSnapshot(void* ctx, FlyoutSnapshot* outSnap) {
-    (void)ctx;
-    EnterCriticalSection(&g_deviceLock);
-    outSnap->config = g_config;
-    outSnap->autoStart = IsAutoStartEnabled();
-    outSnap->deviceCount = g_deviceCount;
-    if (g_deviceCount > 0) {
-        memcpy(outSnap->devices, g_devices, sizeof(PeripheralDevice) * g_deviceCount);
-    }
-    LeaveCriticalSection(&g_deviceLock);
-}
-
-static void OnFlyoutRefresh(void* ctx) {
-    (void)ctx;
-    TriggerRefresh();
-}
-
-static void OnFlyoutClearDevices(void* ctx) {
-    (void)ctx;
-    EnterCriticalSection(&g_deviceLock);
-    g_deviceCount = 0;
-    memset(g_devices, 0, sizeof(g_devices));
-    PersistAllStateLocked();
-    LeaveCriticalSection(&g_deviceLock);
-    UpdateTrayDisplay();
-    TriggerRefresh();
-}
-
-static void OnFlyoutRename(void* ctx, const WCHAR* persistentId, const WCHAR* newCustomName) {
-    (void)ctx;
-    if (!persistentId) return;
     WCHAR trimmed[128] = {0};
-    if (newCustomName) {
-        const WCHAR* s = newCustomName;
-        while (*s == L' ' || *s == L'\t') s++;
-        wcsncpy_s(trimmed, 128, s, _TRUNCATE);
-        size_t len = wcslen(trimmed);
-        while (len > 0 && (trimmed[len - 1] == L' ' || trimmed[len - 1] == L'\t')) {
-            trimmed[--len] = L'\0';
-        }
+    const WCHAR* s = rawName.c_str();
+    while (*s == L' ' || *s == L'\t') s++;
+    wcsncpy_s(trimmed, 128, s, _TRUNCATE);
+    size_t len = wcslen(trimmed);
+    while (len > 0 && (trimmed[len - 1] == L' ' || trimmed[len - 1] == L'\t')) {
+        trimmed[--len] = L'\0';
     }
 
     EnterCriticalSection(&g_deviceLock);
     for (int i = 0; i < g_deviceCount; i++) {
-        if (wcscmp(g_devices[i].persistentId, persistentId) == 0) {
+        if (wcscmp(g_devices[i].persistentId, persistentId.c_str()) == 0) {
             if (trimmed[0] == L'\0' || wcscmp(trimmed, g_devices[i].defaultName) == 0) {
                 g_devices[i].customName[0] = L'\0';
             } else {
@@ -360,81 +325,89 @@ static void OnFlyoutRename(void* ctx, const WCHAR* persistentId, const WCHAR* ne
         }
     }
     LeaveCriticalSection(&g_deviceLock);
-    UpdateTrayDisplay();
+
+    if (g_hWnd) {
+        PostMessageW(g_hWnd, WM_APP_REFRESH_DONE, 0, 0);
+    }
 }
 
-static void OnFlyoutToggleIgnore(void* ctx, const WCHAR* persistentId) {
+static void OnIpcToggleIgnore(void* ctx, const char* idUtf8) {
     (void)ctx;
-    if (!persistentId) return;
+    if (!idUtf8 || !idUtf8[0]) return;
+    std::wstring persistentId = Utf8ToWide(idUtf8);
+
     EnterCriticalSection(&g_deviceLock);
     for (int i = 0; i < g_deviceCount; i++) {
-        if (wcscmp(g_devices[i].persistentId, persistentId) == 0) {
+        if (wcscmp(g_devices[i].persistentId, persistentId.c_str()) == 0) {
             g_devices[i].isIgnored = !g_devices[i].isIgnored;
             PersistAllStateLocked();
             break;
         }
     }
     LeaveCriticalSection(&g_deviceLock);
-    UpdateTrayDisplay();
+
+    if (g_hWnd) {
+        PostMessageW(g_hWnd, WM_APP_REFRESH_DONE, 0, 0);
+    }
 }
 
-static void OnFlyoutSetHidden(void* ctx, const WCHAR* persistentId, bool hidden) {
+static void OnIpcSetHidden(void* ctx, const char* idUtf8, bool hidden) {
     (void)ctx;
-    if (!persistentId) return;
+    if (!idUtf8 || !idUtf8[0]) return;
+    std::wstring persistentId = Utf8ToWide(idUtf8);
+
     EnterCriticalSection(&g_deviceLock);
     for (int i = 0; i < g_deviceCount; i++) {
-        if (wcscmp(g_devices[i].persistentId, persistentId) == 0) {
+        if (wcscmp(g_devices[i].persistentId, persistentId.c_str()) == 0) {
             g_devices[i].isHidden = hidden;
             PersistAllStateLocked();
             break;
         }
     }
     LeaveCriticalSection(&g_deviceLock);
-    UpdateTrayDisplay();
-}
 
-static void OnFlyoutSetInterval(void* ctx, DWORD intervalMs) {
-    (void)ctx;
-    if (!IsValidRefreshIntervalMs(intervalMs)) return;
-    EnterCriticalSection(&g_deviceLock);
-    g_config.refreshIntervalMs = intervalMs;
-    PersistAllStateLocked();
-    LeaveCriticalSection(&g_deviceLock);
     if (g_hWnd) {
-        SetTimer(g_hWnd, TIMER_ID_REFRESH, intervalMs, NULL);
+        PostMessageW(g_hWnd, WM_APP_REFRESH_DONE, 0, 0);
     }
 }
 
-static void OnFlyoutSetLowAlert(void* ctx, int lowAlertPct) {
+static void OnIpcClearDevices(void* ctx) {
     (void)ctx;
-    if (lowAlertPct < MIN_LOW_ALERT_PCT) lowAlertPct = MIN_LOW_ALERT_PCT;
-    if (lowAlertPct > MAX_LOW_ALERT_PCT) lowAlertPct = MAX_LOW_ALERT_PCT;
     EnterCriticalSection(&g_deviceLock);
-    g_config.lowAlertPct = lowAlertPct;
+    g_deviceCount = 0;
+    memset(g_devices, 0, sizeof(g_devices));
     PersistAllStateLocked();
     LeaveCriticalSection(&g_deviceLock);
-}
 
-static void OnFlyoutToggleAutoStart(void* ctx) {
-    (void)ctx;
-    WCHAR exePath[MAX_PATH] = {0};
-    GetModuleFileNameW(NULL, exePath, MAX_PATH);
-    SetAutoStartEnabled(!IsAutoStartEnabled(), exePath);
-    PersistAllState();
-}
-
-static void OnFlyoutOpenConfig(void* ctx) {
-    (void)ctx;
-    WCHAR dirPath[MAX_PATH] = {0};
-    if (GetConfigDirectory(dirPath, MAX_PATH, true)) {
-        ShellExecuteW(NULL, L"open", dirPath, NULL, NULL, SW_SHOWNORMAL);
+    if (g_hWnd) {
+        PostMessageW(g_hWnd, WM_APP_REFRESH_DONE, 0, 0);
     }
+    TriggerRefresh();
 }
 
-static void OnFlyoutExitApp(void* ctx) {
+static void OnIpcStop(void* ctx) {
     (void)ctx;
     if (g_hWnd) {
         PostMessageW(g_hWnd, WM_CLOSE, 0, 0);
+    }
+}
+
+// ===== Out-of-process Flyout Launcher =====
+
+static void SpawnFlyoutProcess(int anchorX, int anchorY) {
+    WCHAR exePath[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+
+    WCHAR cmdLine[MAX_PATH + 64] = {0};
+    swprintf_s(cmdLine, MAX_PATH + 64, L"\"%s\" --flyout %d %d", exePath, anchorX, anchorY);
+
+    STARTUPINFOW si = {0};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {0};
+    if (CreateProcessW(exePath, cmdLine, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
     }
 }
 
@@ -450,8 +423,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_APP_REFRESH_DONE: {
             UpdateTrayDisplay();
             CheckLowBatteryAlerts();
-            NotifyFlyoutDataChanged();
-            if (!IsFlyoutOpen()) TrimWorkingSetMemory();
+            HWND hFly = FindWindowW(FLYOUT_WINDOW_CLASS, NULL);
+            if (hFly) {
+                PostMessageW(hFly, WM_APP_FLYOUT_REFRESH, 0, 0);
+            }
+            TrimWorkingSetMemory();
             break;
         }
         case WM_APP_CONFIG_RELOADED: {
@@ -459,27 +435,29 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             DWORD interval = g_config.refreshIntervalMs;
             LeaveCriticalSection(&g_deviceLock);
             SetTimer(hWnd, TIMER_ID_REFRESH, interval, NULL);
-            NotifyFlyoutDataChanged();
+            HWND hFly = FindWindowW(FLYOUT_WINDOW_CLASS, NULL);
+            if (hFly) {
+                PostMessageW(hFly, WM_APP_FLYOUT_REFRESH, 0, 0);
+            }
+            break;
+        }
+        case WM_APP_FLYOUT_CLOSED: {
+            g_lastFlyoutDismissTick = GetTickCount64();
+            TrimWorkingSetMemory();
             break;
         }
         case WM_TRAYICON: {
             UINT eventCode = (UINT)(lParam & 0xFFFF);
             if (eventCode == WM_LBUTTONUP || eventCode == WM_RBUTTONUP) {
-                POINT pt;
-                GetCursorPos(&pt);
-                FlyoutCallbacks cb = {};
-                cb.getSnapshot = OnFlyoutGetSnapshot;
-                cb.onRefresh = OnFlyoutRefresh;
-                cb.onClearDeviceList = OnFlyoutClearDevices;
-                cb.onRenameDevice = OnFlyoutRename;
-                cb.onToggleIgnore = OnFlyoutToggleIgnore;
-                cb.onSetHidden = OnFlyoutSetHidden;
-                cb.onSetInterval = OnFlyoutSetInterval;
-                cb.onSetLowAlert = OnFlyoutSetLowAlert;
-                cb.onToggleAutoStart = OnFlyoutToggleAutoStart;
-                cb.onOpenConfigFolder = OnFlyoutOpenConfig;
-                cb.onExitApp = OnFlyoutExitApp;
-                ToggleFlyoutAt(hWnd, pt.x, pt.y, &cb);
+                HWND hFly = FindWindowW(FLYOUT_WINDOW_CLASS, NULL);
+                if (hFly) {
+                    PostMessageW(hFly, WM_CLOSE, 0, 0);
+                    g_lastFlyoutDismissTick = GetTickCount64();
+                } else if ((GetTickCount64() - g_lastFlyoutDismissTick) > 220) {
+                    POINT pt;
+                    GetCursorPos(&pt);
+                    SpawnFlyoutProcess(pt.x, pt.y);
+                }
             }
             break;
         }
@@ -495,18 +473,21 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_DESTROY: {
             KillTimer(hWnd, TIMER_ID_REFRESH);
-            CloseFlyoutNow();
+            HWND hFly = FindWindowW(FLYOUT_WINDOW_CLASS, NULL);
+            if (hFly) {
+                PostMessageW(hFly, WM_CLOSE, 0, 0);
+            }
             StopIpcServer();
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             for (int i = 0; i < 4; i++) {
                 if (g_hIcons[i]) {
-                    DestroyIcon(g_hIcons[i]);
+                    bool duplicate = false;
+                    for (int j = 0; j < i; j++) {
+                        if (g_hIcons[j] == g_hIcons[i]) { duplicate = true; break; }
+                    }
+                    if (!duplicate) DestroyIcon(g_hIcons[i]);
                     g_hIcons[i] = NULL;
                 }
-            }
-            if (g_hWpdMod) {
-                FreeLibrary(g_hWpdMod);
-                g_hWpdMod = NULL;
             }
             PostQuitMessage(0);
             break;
@@ -521,6 +502,31 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     (void)hPrevInstance;
     (void)lpCmdLine;
     (void)nCmdShow;
+
+    typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        PFN_SetProcessDpiAwarenessContext pSetDpi =
+            (PFN_SetProcessDpiAwarenessContext)GetProcAddress(hUser32, "SetProcessDpiAwarenessContext");
+        if (pSetDpi) {
+            pSetDpi((DPI_AWARENESS_CONTEXT)-4);
+        }
+    }
+
+    const WCHAR* rawCmd = GetCommandLineW();
+    if (rawCmd) {
+        const WCHAR* flyArg = wcsstr(rawCmd, L"--flyout");
+        if (flyArg) {
+            int x = 0, y = 0;
+            if (swscanf_s(flyArg + 8, L"%d %d", &x, &y) != 2) {
+                POINT pt;
+                GetCursorPos(&pt);
+                x = pt.x;
+                y = pt.y;
+            }
+            return RunFlyoutProcess(hInstance, x, y);
+        }
+    }
 
     HANDLE hMutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -571,6 +577,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     ipcCb.onStatus = OnIpcStatus;
     ipcCb.onRefresh = OnIpcRefresh;
     ipcCb.onConfigReload = OnIpcConfigReload;
+    ipcCb.onRename = OnIpcRename;
+    ipcCb.onToggleIgnore = OnIpcToggleIgnore;
+    ipcCb.onSetHidden = OnIpcSetHidden;
+    ipcCb.onClearDevices = OnIpcClearDevices;
     ipcCb.onStop = OnIpcStop;
     StartIpcServer(&ipcCb);
 
@@ -588,7 +598,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         DispatchMessageW(&msg);
     }
 
-    CloseFlyoutNow();
     StopIpcServer();
     if (g_refreshDoneEvent) {
         CloseHandle(g_refreshDoneEvent);

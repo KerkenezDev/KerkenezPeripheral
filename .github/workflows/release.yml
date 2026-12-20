@@ -9,7 +9,7 @@ on:
       tag:
         description: 'Release Tag (e.g. v0.3.0)'
         required: true
-        default: 'v0.3.0'
+        default: 'v0.4.0'
 
 jobs:
   build-and-release:
@@ -31,8 +31,8 @@ jobs:
       - name: Compile KerkenezPeripheral & kperipheral
         run: |
           New-Item -ItemType Directory -Path ./publish -Force | Out-Null
-          cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:./publish/KerkenezPeripheral.exe main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp peripheral_cli_installer.cpp peripheral_flyout.cpp resource.res /link /SUBSYSTEM:WINDOWS
-          cl /nologo /EHsc /O2 /MT /W3 /DNDEBUG /Fe:./publish/kperipheral.exe cli_main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp /link /SUBSYSTEM:CONSOLE
+          cl /nologo /utf-8 /EHsc /O2 /MT /W3 /DNDEBUG /Fe:./publish/KerkenezPeripheral.exe main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp peripheral_cli_installer.cpp peripheral_flyout.cpp resource.res /link /SUBSYSTEM:WINDOWS
+          cl /nologo /utf-8 /EHsc /O2 /MT /W3 /DNDEBUG /Fe:./publish/kperipheral.exe cli_main.cpp peripheral_hid.cpp peripheral_state.cpp peripheral_ipc.cpp /link /SUBSYSTEM:CONSOLE
         shell: pwsh
 
       - name: Package Release ZIP & SHA-256 Checksums

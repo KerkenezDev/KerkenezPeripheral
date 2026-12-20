@@ -16,6 +16,10 @@ struct IpcServerCallbacks {
     std::string (*onStatus)(void* ctx);
     std::string (*onRefresh)(void* ctx);
     std::string (*onConfigReload)(void* ctx);
+    void (*onRename)(void* ctx, const char* idUtf8, const char* nameUtf8);
+    void (*onToggleIgnore)(void* ctx, const char* idUtf8);
+    void (*onSetHidden)(void* ctx, const char* idUtf8, bool hidden);
+    void (*onClearDevices)(void* ctx);
     void (*onStop)(void* ctx);
 };
 

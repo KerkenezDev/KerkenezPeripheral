@@ -111,6 +111,37 @@ static std::string DispatchIpcRequest(const std::string& rawReq) {
         if (g_callbacks.onConfigReload) return g_callbacks.onConfigReload(g_callbacks.context);
         return "{\"ok\":true}";
     }
+    if (cmd.rfind("RENAME ", 0) == 0) {
+        std::string payload = cmd.substr(7);
+        size_t tab = payload.find('\t');
+        if (g_callbacks.onRename && !payload.empty()) {
+            std::string id = (tab != std::string::npos) ? payload.substr(0, tab) : payload;
+            std::string name = (tab != std::string::npos) ? payload.substr(tab + 1) : std::string();
+            g_callbacks.onRename(g_callbacks.context, id.c_str(), name.c_str());
+        }
+        return "{\"ok\":true}";
+    }
+    if (cmd.rfind("TOGGLE_IGNORE ", 0) == 0) {
+        std::string id = cmd.substr(14);
+        if (!id.empty() && g_callbacks.onToggleIgnore) {
+            g_callbacks.onToggleIgnore(g_callbacks.context, id.c_str());
+        }
+        return "{\"ok\":true}";
+    }
+    if (cmd.rfind("SET_HIDDEN ", 0) == 0) {
+        std::string payload = cmd.substr(11);
+        size_t tab = payload.find('\t');
+        if (tab != std::string::npos && g_callbacks.onSetHidden) {
+            std::string id = payload.substr(0, tab);
+            bool hidden = (payload.substr(tab + 1) == "1");
+            g_callbacks.onSetHidden(g_callbacks.context, id.c_str(), hidden);
+        }
+        return "{\"ok\":true}";
+    }
+    if (cmd == "CLEAR_DEVICES") {
+        if (g_callbacks.onClearDevices) g_callbacks.onClearDevices(g_callbacks.context);
+        return "{\"ok\":true}";
+    }
     if (cmd == "STOP") {
         if (g_callbacks.onStop) g_callbacks.onStop(g_callbacks.context);
         return "{\"ok\":true}";
