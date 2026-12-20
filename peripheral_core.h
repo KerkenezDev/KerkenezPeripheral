@@ -14,8 +14,8 @@
 #include <windows.h>
 #include <string>
 
-#define APP_VERSION_A "0.4.0"
-#define APP_VERSION_W L"0.4.0"
+#define APP_VERSION_A "0.4.1"
+#define APP_VERSION_W L"0.4.1"
 
 #define APP_TITLE L"KerkenezPeripheral"
 #define WINDOW_CLASS L"KerkenezPeripheralNativeTrayClass"

@@ -69,6 +69,8 @@ struct DeviceApis {
     BOOLEAN (WINAPI *HidD_SetFeature)(HANDLE, PVOID, ULONG);
     BOOLEAN (WINAPI *HidD_GetFeature)(HANDLE, PVOID, ULONG);
     BOOLEAN (WINAPI *HidD_GetInputReport)(HANDLE, PVOID, ULONG);
+    BOOLEAN (WINAPI *HidD_FlushQueue)(HANDLE);
+    BOOLEAN (WINAPI *HidD_SetOutputReport)(HANDLE, PVOID, ULONG);
     NTSTATUS (WINAPI *HidP_GetCaps)(PHIDP_PREPARSED_DATA, PHIDP_CAPS);
     NTSTATUS (WINAPI *HidP_GetValueCaps)(HIDP_REPORT_TYPE, PHIDP_VALUE_CAPS, PUSHORT, PHIDP_PREPARSED_DATA);
     NTSTATUS (WINAPI *HidP_GetUsageValue)(HIDP_REPORT_TYPE, USAGE, USHORT, USAGE, PULONG, PHIDP_PREPARSED_DATA, PCHAR, ULONG);
@@ -109,6 +111,8 @@ struct DeviceApis {
         *(FARPROC*)&HidD_SetFeature            = GetProcAddress(hHid, "HidD_SetFeature");
         *(FARPROC*)&HidD_GetFeature            = GetProcAddress(hHid, "HidD_GetFeature");
         *(FARPROC*)&HidD_GetInputReport        = GetProcAddress(hHid, "HidD_GetInputReport");
+        *(FARPROC*)&HidD_FlushQueue            = GetProcAddress(hHid, "HidD_FlushQueue");
+        *(FARPROC*)&HidD_SetOutputReport       = GetProcAddress(hHid, "HidD_SetOutputReport");
         *(FARPROC*)&HidP_GetCaps               = GetProcAddress(hHid, "HidP_GetCaps");
         *(FARPROC*)&HidP_GetValueCaps          = GetProcAddress(hHid, "HidP_GetValueCaps");
         *(FARPROC*)&HidP_GetUsageValue         = GetProcAddress(hHid, "HidP_GetUsageValue");
@@ -297,7 +301,10 @@ static int QuerySingleStandardHidBattery(const DeviceApis& api, const Peripheral
     return resultBattery;
 }
 
-static int QuerySingleKeychronBattery(const PeripheralDevice* dev) {
+static void QuerySingleKeychronPower(const DeviceApis& api, const PeripheralDevice* dev, int* outBattery, ChargingState* outCharging) {
+    *outBattery = -1;
+    *outCharging = CHARGING_UNKNOWN;
+
     int pathCount = 0;
     const WCHAR* paths[MAX_CANDIDATE_PATHS + 1];
     if (dev->queryPath[0] != L'\0') paths[pathCount++] = dev->queryPath;
@@ -311,57 +318,105 @@ static int QuerySingleKeychronBattery(const PeripheralDevice* dev) {
         HANDLE hDev = CreateFileW(paths[p], GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
         if (hDev == INVALID_HANDLE_VALUE) continue;
 
-        BYTE outBuf[64] = {0};
-        outBuf[0] = 0xB3;
-        outBuf[1] = 0x06;
-
-        OVERLAPPED ovWrite = {0};
-        ovWrite.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-        DWORD written = 0;
-        BOOL wRes = WriteFile(hDev, outBuf, 64, &written, &ovWrite);
-        if (!wRes && GetLastError() == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(ovWrite.hEvent, 300) == WAIT_OBJECT_0) {
-                GetOverlappedResult(hDev, &ovWrite, &written, FALSE);
-                wRes = TRUE;
-            } else {
-                CancelIo(hDev);
-                GetOverlappedResult(hDev, &ovWrite, &written, TRUE);
-                wRes = FALSE;
+        HIDP_CAPS caps = {0};
+        bool gotCaps = false;
+        PHIDP_PREPARSED_DATA pPrep = NULL;
+        if (api.HidD_GetPreparsedData(hDev, &pPrep)) {
+            if (api.HidP_GetCaps(pPrep, &caps) == HIDP_STATUS_SUCCESS) {
+                gotCaps = true;
             }
+            api.HidD_FreePreparsedData(pPrep);
         }
-        if (ovWrite.hEvent) CloseHandle(ovWrite.hEvent);
 
-        if (wRes) {
-            BYTE inBuf[65] = {0};
-            OVERLAPPED ovRead = {0};
-            ovRead.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-            DWORD readBytes = 0;
-            BOOL rRes = ReadFile(hDev, inBuf, 64, &readBytes, &ovRead);
-            if (!rRes && GetLastError() == ERROR_IO_PENDING) {
-                if (WaitForSingleObject(ovRead.hEvent, 400) == WAIT_OBJECT_0) {
-                    GetOverlappedResult(hDev, &ovRead, &readBytes, FALSE);
-                    rRes = TRUE;
+        if (!gotCaps || caps.UsagePage != 0xFFC1 || caps.InputReportByteLength < 21 || caps.OutputReportByteLength < 21) {
+            CloseHandle(hDev);
+            continue;
+        }
+
+        DWORD outLen = caps.OutputReportByteLength;
+        DWORD inLen = caps.InputReportByteLength;
+        if (outLen > 128 || inLen > 128) {
+            CloseHandle(hDev);
+            continue;
+        }
+
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) Sleep(80);
+            if (api.HidD_FlushQueue) api.HidD_FlushQueue(hDev);
+
+            BYTE outBuf[128] = {0};
+            outBuf[0] = 0xB3;
+            outBuf[1] = 0x06;
+
+            OVERLAPPED ovWrite = {0};
+            ovWrite.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+            DWORD written = 0;
+            BOOL wRes = WriteFile(hDev, outBuf, outLen, &written, &ovWrite);
+            if (!wRes && GetLastError() == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(ovWrite.hEvent, 300) == WAIT_OBJECT_0) {
+                    wRes = GetOverlappedResult(hDev, &ovWrite, &written, FALSE);
                 } else {
                     CancelIo(hDev);
-                    GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
-                    rRes = FALSE;
+                    GetOverlappedResult(hDev, &ovWrite, &written, TRUE);
+                    wRes = FALSE;
                 }
             }
-            if (ovRead.hEvent) CloseHandle(ovRead.hEvent);
+            if (ovWrite.hEvent) CloseHandle(ovWrite.hEvent);
 
-            if (rRes && readBytes >= 21) {
-                int bat = -1;
-                if (inBuf[0] == 0xB4 && inBuf[1] == 0x06 && inBuf[2] == 0x00) bat = (int)inBuf[20];
-                else if (inBuf[1] == 0xB4 && inBuf[2] == 0x06 && inBuf[3] == 0x00 && readBytes >= 22) bat = (int)inBuf[21];
-                if (bat > 0 && bat <= 100) {
-                    CloseHandle(hDev);
-                    return bat;
+            if (!wRes && api.HidD_SetOutputReport) {
+                wRes = api.HidD_SetOutputReport(hDev, outBuf, outLen);
+            }
+
+            if (wRes) {
+                ULONGLONG deadline = GetTickCount64() + 500;
+                for (;;) {
+                    ULONGLONG now = GetTickCount64();
+                    if (now >= deadline) break;
+                    DWORD left = (DWORD)(deadline - now);
+
+                    BYTE inBuf[128] = {0};
+                    OVERLAPPED ovRead = {0};
+                    ovRead.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    DWORD readBytes = 0;
+                    BOOL rRes = ReadFile(hDev, inBuf, inLen, &readBytes, &ovRead);
+                    if (!rRes && GetLastError() == ERROR_IO_PENDING) {
+                        if (WaitForSingleObject(ovRead.hEvent, left) == WAIT_OBJECT_0) {
+                            rRes = GetOverlappedResult(hDev, &ovRead, &readBytes, FALSE);
+                        } else {
+                            CancelIo(hDev);
+                            GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
+                            rRes = FALSE;
+                        }
+                    }
+                    if (ovRead.hEvent) CloseHandle(ovRead.hEvent);
+
+                    if (!rRes || readBytes == 0) break;
+
+                    BYTE raw = 0;
+                    bool matched = false;
+                    if (readBytes >= 21 && inBuf[0] == 0xB4 && inBuf[1] == 0x06) {
+                        raw = inBuf[20];
+                        matched = true;
+                    } else if (readBytes >= 22 && inBuf[1] == 0xB4 && inBuf[2] == 0x06) {
+                        raw = inBuf[21];
+                        matched = true;
+                    }
+
+                    if (matched) {
+                        int level = (int)(raw & 0x7F);
+                        bool charging = (raw & 0x80) != 0;
+                        if (level >= 1 && level <= 100) {
+                            *outBattery = level;
+                            *outCharging = charging ? CHARGING_CHARGING : CHARGING_DISCHARGING;
+                            CloseHandle(hDev);
+                            return;
+                        }
+                    }
                 }
             }
         }
         CloseHandle(hDev);
     }
-    return -1;
 }
 
 static void CreateOpenRazerReport(BYTE* buf, BYTE txId, BYTE cmdId) {
@@ -984,10 +1039,13 @@ void PollAllPeripherals(PeripheralDevice* tracked, int* trackedCount, int maxDev
                 detected[i].isCached = false;
             }
         } else if (detected[i].protocol == PROTOCOL_KEYCHRON) {
-            int bat = QuerySingleKeychronBattery(&detected[i]);
+            int bat = -1;
+            ChargingState chg = CHARGING_UNKNOWN;
+            QuerySingleKeychronPower(api, &detected[i], &bat, &chg);
             if (bat >= 0) {
                 detected[i].currentBattery = bat;
                 detected[i].lastBattery = bat;
+                detected[i].chargingState = chg;
                 detected[i].isCached = false;
             }
         } else {

@@ -34,8 +34,10 @@
 #endif
 
 #define WM_APP_FLYOUT_CLI_DONE (WM_APP + 21)
+#define WM_APP_FLYOUT_SYNC_DONE (WM_APP + 22)
 
 static const UINT_PTR TIMER_ANIM_ID = 101;
+static const ULONGLONG SYNC_MIN_DISPLAY_MS = 1200;
 static const int FLYOUT_DIP_W = 308;
 static const int FLYOUT_DIP_H = 408;
 static const int TEXT_SUPERSAMPLE = 2;
@@ -549,6 +551,7 @@ struct HitRegion { HitKind kind; TrayRect bounds; int index; std::wstring devId;
 
 struct CliJobResult { bool ok; WCHAR msg[256]; };
 static volatile LONG g_cliRunning = 0;
+static volatile LONG g_syncRunning = 0;
 static CRITICAL_SECTION g_cliLock;
 static CliJobResult g_cliResult = { false, {0} };
 static bool g_hasCliResult = false;
@@ -588,6 +591,9 @@ struct FlyoutApp {
     float devicesScrollPx = 0.0f, devicesTargetScrollPx = 0.0f, devicesMaxScrollPx = 0.0f;
     float settingsScrollPx = 0.0f, settingsTargetScrollPx = 0.0f, settingsMaxScrollPx = 0.0f;
     float closeHoverAnim = 0.0f, closeHoverTarget = 0.0f;
+    bool syncInFlight = false;
+    ULONGLONG syncStartedTick = 0;
+    float syncFadeAnim = 0.0f;
     bool animRunning = false;
     DWORD lastAnimTick = 0;
 
@@ -650,6 +656,10 @@ struct FlyoutApp {
 
     int GetExpandedDrawerDip() const { return renameMode ? 68 : (hideConfirmMode ? 46 : 38); }
 
+    bool IsSyncHolding() const {
+        return syncInFlight || (syncStartedTick != 0 && (GetTickCount64() - syncStartedTick) < SYNC_MIN_DISPLAY_MS);
+    }
+
     void ScheduleAnim() {
         closeHoverTarget = (hoverKind == HIT_BOTTOM_CLOSE) ? 1.0f : 0.0f;
         devExpandTarget = expandedDevId.empty() ? 0.0f : 1.0f;
@@ -658,7 +668,9 @@ struct FlyoutApp {
                     fabsf(devExpandAnim - devExpandTarget) >= 0.005f ||
                     fabsf(hiddenExpandAnim - hiddenExpandTarget) >= 0.005f ||
                     fabsf(devicesScrollPx - devicesTargetScrollPx) >= 0.5f ||
-                    fabsf(settingsScrollPx - settingsTargetScrollPx) >= 0.5f;
+                    fabsf(settingsScrollPx - settingsTargetScrollPx) >= 0.5f ||
+                    IsSyncHolding() ||
+                    syncFadeAnim >= 0.005f;
         if (need && !animRunning && hwnd) {
             lastAnimTick = GetTickCount();
             animRunning = (SetTimer(hwnd, TIMER_ANIM_ID, 16, NULL) != 0);
@@ -682,11 +694,19 @@ struct FlyoutApp {
         hiddenExpandAnim = Step(hiddenExpandAnim, hiddenExpandTarget, k, 0.006f);
         devicesScrollPx = Step(devicesScrollPx, devicesTargetScrollPx, k, 0.5f);
         settingsScrollPx = Step(settingsScrollPx, settingsTargetScrollPx, k, 0.5f);
+        if (IsSyncHolding()) {
+            syncFadeAnim = 1.0f;
+        } else if (syncFadeAnim > 0.0f) {
+            syncFadeAnim = std::max(0.0f, syncFadeAnim - dt / 220.0f);
+            if (syncFadeAnim <= 0.0f) syncStartedTick = 0;
+        }
         bool still = fabsf(closeHoverAnim - closeHoverTarget) >= 0.005f ||
                      fabsf(devExpandAnim - devExpandTarget) >= 0.005f ||
                      fabsf(hiddenExpandAnim - hiddenExpandTarget) >= 0.005f ||
                      fabsf(devicesScrollPx - devicesTargetScrollPx) >= 0.5f ||
-                     fabsf(settingsScrollPx - settingsTargetScrollPx) >= 0.5f;
+                     fabsf(settingsScrollPx - settingsTargetScrollPx) >= 0.5f ||
+                     IsSyncHolding() ||
+                     syncFadeAnim >= 0.005f;
         if (!still && animRunning && hwnd) { KillTimer(hwnd, TIMER_ANIM_ID); animRunning = false; }
         RenderAndInvalidate();
     }
@@ -739,10 +759,22 @@ struct FlyoutApp {
             else visible.push_back(&devices[i]);
         }
 
-        canvas.DrawText(L"Devices", fonts.titleLg, theme.textPrimary, { body.x + S(12), body.y + S(4), S(120), S(26) }, DT_LEFT);
-        WCHAR cntStr[64];
-        swprintf_s(cntStr, 64, L"%d tracked", (int)visible.size());
-        canvas.DrawText(cntStr, fonts.micro, theme.textMuted, { body.x + S(74), body.y + S(7), S(76), S(22) }, DT_LEFT);
+        canvas.DrawText(L"Devices", fonts.titleLg, theme.textPrimary, { body.x + S(12), body.y + S(4), S(62), S(26) }, DT_LEFT);
+        if (syncFadeAnim < 0.99f) {
+            WCHAR cntStr[64];
+            swprintf_s(cntStr, 64, L"%d tracked", (int)visible.size());
+            Rgba8 cntCol = theme.textMuted.WithAlpha((BYTE)lroundf(theme.textMuted.a * (1.0f - syncFadeAnim)));
+            canvas.DrawText(cntStr, fonts.micro, cntCol, { body.x + S(74), body.y + S(7), S(76), S(22) }, DT_LEFT);
+        }
+        if (syncFadeAnim > 0.01f) {
+            int pillW = S(78), pillH = S(21);
+            TrayRect syncPill = { body.x + (body.w - pillW) / 2, body.y + S(7), pillW, pillH };
+            canvas.FillRoundedRect(syncPill, (float)S(10), theme.accent.WithAlpha((BYTE)lroundf(34.0f * syncFadeAnim)));
+            canvas.StrokeRoundedRect(syncPill, (float)S(10), 1.0f, theme.accent.WithAlpha((BYTE)lroundf(92.0f * syncFadeAnim)));
+            static const WCHAR* kSyncLabels[3] = { L"Syncing.", L"Syncing..", L"Syncing..." };
+            int phase = (syncStartedTick != 0) ? (int)(((GetTickCount64() - syncStartedTick) / 300) % 3) : 2;
+            canvas.DrawText(kSyncLabels[phase], fonts.micro, theme.accent.WithAlpha((BYTE)lroundf(255.0f * syncFadeAnim)), syncPill, DT_CENTER);
+        }
 
         if (!visible.empty() || hiddenCount > 0) {
             TrayRect clearBtn = { body.Right() - S(12) - S(clearArmed ? 92 : 66), body.y + S(7), S(clearArmed ? 92 : 66), S(21) };
@@ -1130,8 +1162,13 @@ struct FlyoutApp {
 
         TrayRect refBtn = { widthPx - S(34), S(6), S(26), S(26) };
         bool refHov = IsHovered(HIT_HEADER_REFRESH);
-        if (refHov) canvas.FillRoundedRect(refBtn, (float)S(5), theme.rowHover);
-        canvas.DrawText(L"\uE72C", fonts.iconMd, refHov ? theme.textPrimary : theme.textSecondary, refBtn, DT_CENTER);
+        if (syncFadeAnim > 0.01f) {
+            canvas.FillRoundedRect(refBtn, (float)S(5), theme.accent.WithAlpha((BYTE)lroundf(36.0f * syncFadeAnim)));
+            canvas.DrawText(L"\uE72C", fonts.iconMd, theme.accent, refBtn, DT_CENTER);
+        } else {
+            if (refHov) canvas.FillRoundedRect(refBtn, (float)S(5), theme.rowHover);
+            canvas.DrawText(L"\uE72C", fonts.iconMd, refHov ? theme.textPrimary : theme.textSecondary, refBtn, DT_CENTER);
+        }
         AddHit(HIT_HEADER_REFRESH, refBtn);
 
         TrayRect body = { 0, hdrH + 1, widthPx, heightPx - hdrH - navH - 1 };
@@ -1189,9 +1226,7 @@ struct FlyoutApp {
 
         switch (h->kind) {
             case HIT_HEADER_REFRESH:
-                SendDaemonCmd("REFRESH", 10000);
-                RefreshData();
-                RenderAndInvalidate();
+                StartSyncAsync();
                 break;
             case HIT_TAB_DEVICES:
                 activeTab = TAB_DEVICES; RenderAndInvalidate(); break;
@@ -1292,6 +1327,33 @@ struct FlyoutApp {
         return 0;
     }
 
+    static unsigned __stdcall SyncThreadProc(void*) {
+        std::string resp;
+        SendIpcCommand("REFRESH", &resp, 10000);
+        InterlockedExchange(&g_syncRunning, 0);
+        EnterCriticalSection(&g_cliLock);
+        HWND t = g_flyoutHwnd;
+        LeaveCriticalSection(&g_cliLock);
+        if (t && IsWindow(t)) PostMessageW(t, WM_APP_FLYOUT_SYNC_DONE, 0, 0);
+        return 0;
+    }
+
+    void StartSyncAsync() {
+        syncStartedTick = GetTickCount64();
+        syncFadeAnim = 1.0f;
+        if (InterlockedCompareExchange(&g_syncRunning, 1, 0) == 0) {
+            syncInFlight = true;
+            uintptr_t ht = _beginthreadex(NULL, 0, SyncThreadProc, NULL, 0, NULL);
+            if (ht) CloseHandle((HANDLE)ht);
+            else {
+                syncInFlight = false;
+                InterlockedExchange(&g_syncRunning, 0);
+            }
+        }
+        ScheduleAnim();
+        RenderAndInvalidate();
+    }
+
     void StartCliInstallAsync() {
         if (InterlockedCompareExchange(&g_cliRunning, 1, 0) != 0) return;
         cliStatusMsg[0] = L'\0'; cliStatusErr = false;
@@ -1322,6 +1384,8 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         case WM_APP_FLYOUT_REFRESH:
             f->RefreshData(); f->ScheduleAnim(); f->RenderAndInvalidate(); return 0;
+        case WM_APP_FLYOUT_SYNC_DONE:
+            f->syncInFlight = false; f->RefreshData(); f->ScheduleAnim(); f->RenderAndInvalidate(); return 0;
         case WM_APP_FLYOUT_CLI_DONE:
             EnterCriticalSection(&g_cliLock);
             if (g_hasCliResult) {
@@ -1482,7 +1546,9 @@ int RunFlyoutProcess(HINSTANCE hInstance, int anchorX, int anchorY) {
         DispatchMessageW(&msg);
     }
 
+    EnterCriticalSection(&g_cliLock);
     g_flyoutHwnd = NULL;
+    LeaveCriticalSection(&g_cliLock);
     g_app = NULL;
     app.canvas.Destroy();
     app.fonts.Destroy();
