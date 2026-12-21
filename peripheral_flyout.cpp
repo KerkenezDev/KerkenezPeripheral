@@ -11,12 +11,16 @@
 #include <string.h>
 #include <process.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <string>
 #include <vector>
 
 #ifdef DrawText
 #undef DrawText
+#endif
+#ifdef small
+#undef small
 #endif
 
 #pragma comment(lib, "user32.lib")
@@ -618,6 +622,131 @@ typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD)
 typedef HRESULT (WINAPI *PFN_DwmExtendFrameIntoClientArea)(HWND, const DwmMargins*);
 typedef BOOL (WINAPI *PFN_SetWindowCompositionAttribute)(HWND, WindowCompositionAttribData*);
 
+// ===== Lazy COM Start Menu (Kerkenez folder) & Desktop Shortcut Helpers =====
+
+static const GUID kClsidShellLink  = { 0x00021401, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID kIidIShellLinkW  = { 0x000214F9, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID kIidIPersistFile = { 0x0000010B, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+
+static bool GetStartMenuKerkenezDir(WCHAR* outDir, DWORD maxLen) {
+    WCHAR programsDir[MAX_PATH] = {0};
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, programsDir))) {
+        return false;
+    }
+    return swprintf_s(outDir, maxLen, L"%s\\Kerkenez", programsDir) > 0;
+}
+
+static bool GetStartMenuShortcutPath(WCHAR* outPath, DWORD maxLen) {
+    WCHAR startDir[MAX_PATH] = {0};
+    if (!GetStartMenuKerkenezDir(startDir, MAX_PATH)) return false;
+    return swprintf_s(outPath, maxLen, L"%s\\Kerkenez Peripheral.lnk", startDir) > 0;
+}
+
+static bool GetDesktopShortcutPath(WCHAR* outPath, DWORD maxLen) {
+    WCHAR deskDir[MAX_PATH] = {0};
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT, deskDir))) {
+        return false;
+    }
+    return swprintf_s(outPath, maxLen, L"%s\\Kerkenez Peripheral.lnk", deskDir) > 0;
+}
+
+static bool AreBothShortcutsPresent() {
+    WCHAR smPath[MAX_PATH] = {0}, dkPath[MAX_PATH] = {0};
+    if (!GetStartMenuShortcutPath(smPath, MAX_PATH) || !GetDesktopShortcutPath(dkPath, MAX_PATH)) {
+        return false;
+    }
+    DWORD smAttr = GetFileAttributesW(smPath);
+    DWORD dkAttr = GetFileAttributesW(dkPath);
+    return (smAttr != INVALID_FILE_ATTRIBUTES) && (dkAttr != INVALID_FILE_ATTRIBUTES);
+}
+
+static bool CreateSingleLnkFile(const WCHAR* lnkPath, const WCHAR* targetExe, const WCHAR* workDir, const WCHAR* desc) {
+    HMODULE hOle32 = LoadLibraryW(L"ole32.dll");
+    if (!hOle32) return false;
+
+    typedef HRESULT (WINAPI *PFN_CoInitializeEx)(LPVOID, DWORD);
+    typedef HRESULT (WINAPI *PFN_CoCreateInstance)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+    typedef void (WINAPI *PFN_CoUninitialize)(void);
+
+    auto pCoInit   = (PFN_CoInitializeEx)GetProcAddress(hOle32, "CoInitializeEx");
+    auto pCoCreate = (PFN_CoCreateInstance)GetProcAddress(hOle32, "CoCreateInstance");
+    auto pCoUninit = (PFN_CoUninitialize)GetProcAddress(hOle32, "CoUninitialize");
+    if (!pCoInit || !pCoCreate || !pCoUninit) {
+        FreeLibrary(hOle32);
+        return false;
+    }
+
+    HRESULT hrInit = pCoInit(NULL, COINIT_APARTMENTTHREADED);
+    bool shouldUninit = SUCCEEDED(hrInit);
+    bool ok = false;
+
+    if (SUCCEEDED(hrInit) || hrInit == RPC_E_CHANGED_MODE) {
+        IShellLinkW* psl = NULL;
+        if (SUCCEEDED(pCoCreate(kClsidShellLink, NULL, CLSCTX_INPROC_SERVER, kIidIShellLinkW, (LPVOID*)&psl)) && psl) {
+            psl->SetPath(targetExe);
+            if (workDir && workDir[0] != L'\0') psl->SetWorkingDirectory(workDir);
+            if (desc && desc[0] != L'\0') psl->SetDescription(desc);
+            psl->SetIconLocation(targetExe, 0);
+
+            IPersistFile* ppf = NULL;
+            if (SUCCEEDED(psl->QueryInterface(kIidIPersistFile, (LPVOID*)&ppf)) && ppf) {
+                ok = SUCCEEDED(ppf->Save(lnkPath, TRUE));
+                ppf->Release();
+            }
+            psl->Release();
+        }
+    }
+
+    if (shouldUninit) pCoUninit();
+    FreeLibrary(hOle32);
+    return ok;
+}
+
+static bool CreateStartMenuAndDesktopShortcuts(WCHAR* outMsg, DWORD outMsgLen) {
+    WCHAR exePath[MAX_PATH] = {0};
+    if (!ReadRegisteredAppPath(exePath, MAX_PATH) || exePath[0] == L'\0') {
+        GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    }
+    if (exePath[0] == L'\0' || GetFileAttributesW(exePath) == INVALID_FILE_ATTRIBUTES) {
+        if (outMsg && outMsgLen > 0) wcscpy_s(outMsg, outMsgLen, L"Could not locate app executable.");
+        return false;
+    }
+
+    WCHAR workDir[MAX_PATH] = {0};
+    wcsncpy_s(workDir, MAX_PATH, exePath, _TRUNCATE);
+    WCHAR* lastSlash = wcsrchr(workDir, L'\\');
+    if (lastSlash) *lastSlash = L'\0';
+
+    WCHAR startDir[MAX_PATH] = {0}, smPath[MAX_PATH] = {0}, dkPath[MAX_PATH] = {0};
+    bool okSm = false, okDk = false;
+
+    if (GetStartMenuKerkenezDir(startDir, MAX_PATH) && GetStartMenuShortcutPath(smPath, MAX_PATH)) {
+        CreateDirectoryW(startDir, NULL);
+        okSm = CreateSingleLnkFile(smPath, exePath, workDir, L"KerkenezPeripheral - Wireless Peripheral Battery Monitor");
+    }
+    if (GetDesktopShortcutPath(dkPath, MAX_PATH)) {
+        okDk = CreateSingleLnkFile(dkPath, exePath, workDir, L"KerkenezPeripheral - Wireless Peripheral Battery Monitor");
+    }
+
+    // Clean up legacy top-level Start Menu shortcut if it exists
+    WCHAR programsDir[MAX_PATH] = {0};
+    if (okSm && SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, programsDir))) {
+        WCHAR legacySm[MAX_PATH] = {0};
+        if (swprintf_s(legacySm, MAX_PATH, L"%s\\Kerkenez Peripheral.lnk", programsDir) > 0 &&
+            GetFileAttributesW(legacySm) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileW(legacySm);
+        }
+    }
+
+    if (outMsg && outMsgLen > 0) {
+        if (okSm && okDk) wcscpy_s(outMsg, outMsgLen, L"Created in Start Menu\\Kerkenez & Desktop.");
+        else if (okSm) wcscpy_s(outMsg, outMsgLen, L"Start Menu\\Kerkenez created; Desktop failed.");
+        else if (okDk) wcscpy_s(outMsg, outMsgLen, L"Desktop created; Start Menu\\Kerkenez failed.");
+        else wcscpy_s(outMsg, outMsgLen, L"Failed to create shortcuts.");
+    }
+    return okSm && okDk;
+}
+
 enum FlyoutTab { TAB_DEVICES = 0, TAB_SETTINGS = 1 };
 enum HitKind {
     HIT_NONE = 0,
@@ -626,7 +755,7 @@ enum HitKind {
     HIT_DEV_RENAME, HIT_DEV_IGNORE, HIT_DEV_HIDE, HIT_DEV_HIDE_CONFIRM, HIT_DEV_HIDE_CANCEL,
     HIT_RENAME_INPUT, HIT_RENAME_SAVE, HIT_RENAME_RESET, HIT_RENAME_CANCEL,
     HIT_CLI_ACTION, HIT_THEME_SEG, HIT_INTERVAL_SEG, HIT_LOW_MINUS, HIT_LOW_PLUS,
-    HIT_AUTOSTART_TOGGLE, HIT_OPEN_CONFIG, HIT_HIDDEN_HEADER, HIT_UNHIDE_BTN
+    HIT_AUTOSTART_TOGGLE, HIT_CREATE_SHORTCUTS, HIT_OPEN_CONFIG, HIT_HIDDEN_HEADER, HIT_UNHIDE_BTN
 };
 struct HitRegion { HitKind kind; TrayRect bounds; int index; std::wstring devId; };
 
@@ -670,6 +799,10 @@ struct FlyoutApp {
     WCHAR cliStatusMsg[256] = {0};
     bool cliStatusErr = false;
 
+    bool shortcutsExist = false;
+    WCHAR shortcutStatusMsg[160] = {0};
+    bool shortcutStatusErr = false;
+
     float devicesScrollPx = 0.0f, devicesTargetScrollPx = 0.0f, devicesMaxScrollPx = 0.0f;
     float settingsScrollPx = 0.0f, settingsTargetScrollPx = 0.0f, settingsMaxScrollPx = 0.0f;
     float closeHoverAnim = 0.0f, closeHoverTarget = 0.0f;
@@ -700,6 +833,7 @@ struct FlyoutApp {
         }
         autoStart = IsAutoStartEnabled();
         cliState = GetCliInstallState(cliInstalledVer, 64);
+        shortcutsExist = AreBothShortcutsPresent();
 
         if (!expandedDevId.empty()) {
             bool visible = false;
@@ -1041,9 +1175,10 @@ struct FlyoutApp {
 
         TrayRect vp = { body.x, body.y + S(34), body.w, body.h - S(38) };
         int cliH = (cliStatusMsg[0] != L'\0') ? S(62) : S(50);
+        int shortcutH = (shortcutStatusMsg[0] != L'\0') ? S(60) : S(48);
         int hListH = hiddenDevs.empty() ? S(30) : ((int)hiddenDevs.size() * S(34) + S(8));
         int hDropH = (int)lroundf(hListH * hiddenExpandAnim);
-        int totalH = cliH + S(6) + S(52) + S(6) + S(52) + S(6) + S(40) + S(6) + S(40) + S(6) + S(36) + S(6) + (S(38) + hDropH) + S(10);
+        int totalH = cliH + S(6) + S(52) + S(6) + S(52) + S(6) + S(40) + S(6) + S(40) + S(6) + shortcutH + S(6) + S(36) + S(6) + (S(38) + hDropH) + S(10);
 
         settingsMaxScrollPx = (float)std::max(0, totalH - vp.h);
         settingsTargetScrollPx = ClampF(settingsTargetScrollPx, 0.0f, settingsMaxScrollPx);
@@ -1158,6 +1293,23 @@ struct FlyoutApp {
             canvas.DrawToggleSwitch({ c.Right() - S(46), c.y + S(11), S(36), S(18) }, autoStart, theme);
             if (c.Bottom() >= vp.y && c.y <= vp.Bottom()) AddHit(HIT_AUTOSTART_TOGGLE, c);
             curY += S(40) + S(6);
+        }
+
+        // 5. Shortcuts (Start Menu\Kerkenez & Desktop)
+        {
+            TrayRect c = { cardX, curY, cardW, shortcutH };
+            canvas.FillRoundedRect(c, (float)S(8), theme.cardBg);
+            canvas.StrokeRoundedRect(c, (float)S(8), 1.0f, theme.divider);
+            canvas.DrawText(L"Shortcuts", fonts.body, theme.textPrimary, { c.x + S(10), c.y + S(6), c.w - S(94), S(18) }, DT_LEFT);
+            canvas.DrawText(L"Start Menu (Kerkenez) & Desktop", fonts.micro, theme.textMuted, { c.x + S(10), c.y + S(24), c.w - S(94), S(16) }, DT_LEFT | DT_END_ELLIPSIS);
+            TrayRect btn = { c.Right() - S(82), c.y + S(12), S(72), S(24) };
+            DrawGlassBtn(btn, (float)S(5), IsHovered(HIT_CREATE_SHORTCUTS), shortcutsExist ? L"Update" : L"Create", fonts.micro);
+            if (btn.Bottom() >= vp.y && btn.y <= vp.Bottom()) AddHit(HIT_CREATE_SHORTCUTS, btn);
+            if (shortcutStatusMsg[0] != L'\0') {
+                canvas.DrawText(shortcutStatusMsg, fonts.micro, shortcutStatusErr ? theme.dangerText : theme.statusGood,
+                    { c.x + S(10), c.y + S(41), c.w - S(20), S(16) }, DT_LEFT | DT_END_ELLIPSIS);
+            }
+            curY += shortcutH + S(6);
         }
 
         // 5. Open Config Folder
@@ -1415,6 +1567,13 @@ struct FlyoutApp {
                 if (!ReadRegisteredAppPath(appPath, MAX_PATH)) GetModuleFileNameW(NULL, appPath, MAX_PATH);
                 SetAutoStartEnabled(!IsAutoStartEnabled(), appPath);
                 SaveConfigAndReload(); RefreshData(); RenderAndInvalidate(); break;
+            }
+            case HIT_CREATE_SHORTCUTS: {
+                bool ok = CreateStartMenuAndDesktopShortcuts(shortcutStatusMsg, 160);
+                shortcutStatusErr = !ok;
+                shortcutsExist = AreBothShortcutsPresent();
+                RenderAndInvalidate();
+                break;
             }
             case HIT_OPEN_CONFIG: {
                 WCHAR dir[MAX_PATH] = {0};
