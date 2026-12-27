@@ -1,5 +1,6 @@
 #include "peripheral_core.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,6 +125,12 @@ bool GetConfigFilePath(WCHAR* outPath, DWORD maxLen, bool createDir) {
 bool GetStateFilePath(WCHAR* outPath, DWORD maxLen, bool createDir) {
     if (!GetConfigDirectory(outPath, maxLen, createDir)) return false;
     wcscat_s(outPath, maxLen, L"\\state.json");
+    return true;
+}
+
+bool GetBatteryStatsFilePath(WCHAR* outPath, DWORD maxLen, bool createDir) {
+    if (!GetConfigDirectory(outPath, maxLen, createDir)) return false;
+    wcscat_s(outPath, maxLen, L"\\battery_stats.json");
     return true;
 }
 
@@ -436,6 +443,50 @@ void FormatUtcIso8601Now(char* outBuf, size_t maxLen) {
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
 }
 
+ULONGLONG GetUtcUnixSecondsNow() {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    const ULONGLONG EPOCH_DIFF_100NS = 116444736000000000ULL;
+    if (uli.QuadPart < EPOCH_DIFF_100NS) return 0;
+    return (uli.QuadPart - EPOCH_DIFF_100NS) / 10000000ULL;
+}
+
+void InitBatteryStatsTracker(BatteryStatsTracker* st) {
+    if (!st) return;
+    memset(st, 0, sizeof(BatteryStatsTracker));
+    st->anchorBattery = -1;
+    st->prevBattery = -1;
+}
+
+bool IsBatteryEstimateReady(const BatteryStatsTracker* st) {
+    if (!st || st->ewmaWallSecPerPct <= 0.0f) return false;
+    if (st->trackedSpanSec >= 7u * 86400u && st->observedPct >= 5u) return true;
+    if (st->trackedSpanSec >= 86400u && st->observedPct >= 15u) return true;
+    return false;
+}
+
+int ComputeEstimatedRemainingMinutes(const PeripheralDevice* dev) {
+    if (!dev || !dev->isConnected || dev->isIgnored || dev->chargingState == CHARGING_CHARGING) {
+        return -1;
+    }
+    int bat = (dev->currentBattery >= 0) ? dev->currentBattery : dev->lastBattery;
+    if (bat > 100) bat = 100;
+    if (bat < 0 || !IsBatteryEstimateReady(&dev->stats)) {
+        return -1;
+    }
+    if (!isfinite(dev->stats.ewmaWallSecPerPct) || dev->stats.ewmaWallSecPerPct <= 0.0f || dev->stats.ewmaWallSecPerPct > 43200.0f) {
+        return -1;
+    }
+    double remSec = (double)bat * (double)dev->stats.ewmaWallSecPerPct;
+    int mins = (int)(remSec / 60.0 + 0.5);
+    if (bat > 0 && mins < 1) mins = 1;
+    if (mins > 525600) mins = 525600;
+    return mins;
+}
+
 static bool ReadFileUtf8Shared(const WCHAR* path, std::string* outContent) {
     HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) return false;
@@ -543,6 +594,26 @@ static bool ExtractJsonInt(const char* objStart, const char* objEnd, const char*
     return true;
 }
 
+static bool ExtractJsonDouble(const char* objStart, const char* objEnd, const char* key, double* outVal) {
+    const char* valStart = FindJsonKey(objStart, objEnd, key);
+    if (!valStart) return false;
+    while (valStart < objEnd && (*valStart == ' ' || *valStart == '\t' || *valStart == '\r' || *valStart == '\n' || *valStart == '\"')) valStart++;
+    if (valStart >= objEnd) return false;
+    if (_strnicmp(valStart, "null", 4) == 0) return false;
+    *outVal = strtod(valStart, NULL);
+    return true;
+}
+
+static bool ExtractJsonUInt64(const char* objStart, const char* objEnd, const char* key, ULONGLONG* outVal) {
+    const char* valStart = FindJsonKey(objStart, objEnd, key);
+    if (!valStart) return false;
+    while (valStart < objEnd && (*valStart == ' ' || *valStart == '\t' || *valStart == '\r' || *valStart == '\n' || *valStart == '\"')) valStart++;
+    if (valStart >= objEnd) return false;
+    if (_strnicmp(valStart, "null", 4) == 0 || *valStart == '-') return false;
+    *outVal = (ULONGLONG)_strtoui64(valStart, NULL, 10);
+    return true;
+}
+
 static bool ExtractJsonBool(const char* objStart, const char* objEnd, const char* key, bool* outVal) {
     const char* valStart = FindJsonKey(objStart, objEnd, key);
     if (!valStart) return false;
@@ -618,6 +689,10 @@ static void ParseDevicesFromJson(const char* buf, size_t bufLen, PeripheralDevic
         ExtractJsonInt(objStart, objEnd, stateSchema ? "product_id" : "pid", &pidVal);
         bool hasLastBat = ExtractJsonInt(objStart, objEnd, stateSchema ? "last_battery" : "lastBattery", &lastBat);
         bool hasCurBat = stateSchema ? ExtractJsonInt(objStart, objEnd, "battery", &curBat) : false;
+        ULONGLONG awakeSecVal = 0;
+        int estRemMinVal = -1;
+        bool hasAwakeSec = stateSchema ? ExtractJsonUInt64(objStart, objEnd, "awake_seconds", &awakeSecVal) : false;
+        bool hasEstRem = stateSchema ? ExtractJsonInt(objStart, objEnd, "estimated_remaining_minutes", &estRemMinVal) : false;
         bool hasIgnored = ExtractJsonBool(objStart, objEnd, stateSchema ? "is_ignored" : "isIgnored", &isIgnoredVal);
         bool hasHidden = ExtractJsonBool(objStart, objEnd, stateSchema ? "is_hidden" : "isHidden", &isHiddenVal);
         bool hasConn = ExtractJsonBool(objStart, objEnd, stateSchema ? "is_connected" : "isConnected", &isConnVal);
@@ -640,6 +715,9 @@ static void ParseDevicesFromJson(const char* buf, size_t bufLen, PeripheralDevic
                 devs[idx].currentBattery = -1;
                 devs[idx].lastBattery = -1;
                 devs[idx].chargingState = CHARGING_UNKNOWN;
+                InitBatteryStatsTracker(&devs[idx].stats);
+                devs[idx].awakeSeconds = 0;
+                devs[idx].estimatedRemainingMinutes = -1;
             }
 
             wcsncpy_s(devs[idx].persistentId, 128, id, _TRUNCATE);
@@ -657,6 +735,12 @@ static void ParseDevicesFromJson(const char* buf, size_t bufLen, PeripheralDevic
                 devs[idx].isConnected = hasConn ? isConnVal : false;
                 devs[idx].isCached = hasCached ? isCachedVal : false;
                 devs[idx].chargingState = ParseChargingString(chargeStr);
+                devs[idx].awakeSeconds = hasAwakeSec ? ((awakeSecVal > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)awakeSecVal) : 0;
+                if (hasEstRem && estRemMinVal >= 0) {
+                    devs[idx].estimatedRemainingMinutes = (estRemMinVal > 525600) ? 525600 : estRemMinVal;
+                } else {
+                    devs[idx].estimatedRemainingMinutes = -1;
+                }
             } else {
                 devs[idx].currentBattery = lastBat;
                 devs[idx].isCached = (lastBat > 0);
@@ -672,11 +756,10 @@ static void ParseDevicesFromJson(const char* buf, size_t bufLen, PeripheralDevic
     }
 }
 
-void LoadConfigAndDevices(AppConfig* cfg, PeripheralDevice* devs, int* devCount, int maxDevs) {
+bool LoadConfigOnly(AppConfig* cfg) {
     cfg->refreshIntervalMs = DEFAULT_REFRESH_INTERVAL_MS;
     cfg->lowAlertPct = DEFAULT_LOW_ALERT_PCT;
     cfg->themeMode = THEME_SYSTEM;
-    *devCount = 0;
 
     WCHAR cfgPath[MAX_PATH];
     bool cfgExists = false;
@@ -698,7 +781,6 @@ void LoadConfigAndDevices(AppConfig* cfg, PeripheralDevice* devs, int* devCount,
             if (ExtractJsonStringA(start, end, "Theme", themeStr, sizeof(themeStr))) {
                 cfg->themeMode = ParseThemeModeString(themeStr);
             }
-            ParseDevicesFromJson(start, content.size(), devs, devCount, maxDevs, false);
         }
     }
 
@@ -715,39 +797,40 @@ void LoadConfigAndDevices(AppConfig* cfg, PeripheralDevice* devs, int* devCount,
             RegCloseKey(hKey);
         }
     }
-
-    WCHAR devPath[MAX_PATH];
-    if (GetDevicesFilePath(devPath, MAX_PATH, false)) {
-        std::string content;
-        if (ReadFileUtf8Shared(devPath, &content)) {
-            ParseDevicesFromJson(content.c_str(), content.size(), devs, devCount, maxDevs, false);
-        }
-    }
+    return cfgExists;
 }
 
-bool SaveConfigAndDevices(const AppConfig* cfg, const PeripheralDevice* devs, int devCount) {
-    WCHAR devPath[MAX_PATH], cfgPath[MAX_PATH];
-    if (!GetDevicesFilePath(devPath, MAX_PATH, true)) return false;
+bool SaveConfigOnly(const AppConfig* cfg) {
+    WCHAR cfgPath[MAX_PATH];
     if (!GetConfigFilePath(cfgPath, MAX_PATH, true)) return false;
+
+    char cfgJson[512];
+    int len = sprintf_s(cfgJson, sizeof(cfgJson),
+        "{\n"
+        "  \"RefreshIntervalMs\": %lu,\n"
+        "  \"LowBatteryAlertPct\": %d,\n"
+        "  \"Theme\": \"%s\",\n"
+        "  \"StartWithWindows\": %s\n"
+        "}\n",
+        cfg->refreshIntervalMs,
+        cfg->lowAlertPct,
+        GetThemeModeString(cfg->themeMode),
+        IsAutoStartEnabled() ? "true" : "false"
+    );
+    if (len <= 0) return false;
+    return WriteFileAtomicW(cfgPath, cfgJson, (DWORD)len);
+}
+
+bool SaveDevicesOnly(const PeripheralDevice* devs, int devCount) {
+    WCHAR devPath[MAX_PATH];
+    if (!GetDevicesFilePath(devPath, MAX_PATH, true)) return false;
 
     std::string devJson;
     devJson.reserve(4096);
     devJson += "{\n  \"devices\": [\n";
 
-    int firstMouseBattery = -1;
-    int firstHeadsetBattery = -1;
-    int firstKeyboardBattery = -1;
-
     char line[2048];
     for (int i = 0; i < devCount; i++) {
-        if (devs[i].type == DEVICE_TYPE_MOUSE && firstMouseBattery < 0) {
-            firstMouseBattery = (devs[i].currentBattery >= 0) ? devs[i].currentBattery : devs[i].lastBattery;
-        } else if (devs[i].type == DEVICE_TYPE_HEADSET && firstHeadsetBattery < 0) {
-            firstHeadsetBattery = (devs[i].currentBattery >= 0) ? devs[i].currentBattery : devs[i].lastBattery;
-        } else if (devs[i].type == DEVICE_TYPE_KEYBOARD && firstKeyboardBattery < 0) {
-            firstKeyboardBattery = (devs[i].currentBattery >= 0) ? devs[i].currentBattery : devs[i].lastBattery;
-        }
-
         char escId[256], escCont[128], escDef[256], escCust[256];
         EscapeJsonStringW(devs[i].persistentId, escId, sizeof(escId));
         EscapeJsonStringW(devs[i].containerId, escCont, sizeof(escCont));
@@ -780,60 +863,328 @@ bool SaveConfigAndDevices(const AppConfig* cfg, const PeripheralDevice* devs, in
     }
     devJson += "  ]\n}\n";
 
-    std::string cfgJson;
-    cfgJson.reserve(4096);
-    sprintf_s(line, sizeof(line),
-        "{\n"
-        "  \"RefreshIntervalMs\": %lu,\n"
-        "  \"LowBatteryAlertPct\": %d,\n"
-        "  \"Theme\": \"%s\",\n"
-        "  \"LastMouseBattery\": %d,\n"
-        "  \"LastHeadsetBattery\": %d,\n"
-        "  \"LastKeyboardBattery\": %d,\n"
-        "  \"StartWithWindows\": %s,\n"
-        "  \"devices\": [\n",
-        cfg->refreshIntervalMs,
-        cfg->lowAlertPct,
-        GetThemeModeString(cfg->themeMode),
-        firstMouseBattery,
-        firstHeadsetBattery,
-        firstKeyboardBattery,
-        IsAutoStartEnabled() ? "true" : "false"
-    );
-    cfgJson += line;
+    return WriteFileAtomicW(devPath, devJson.c_str(), (DWORD)devJson.size());
+}
+
+void LoadConfigAndDevices(AppConfig* cfg, PeripheralDevice* devs, int* devCount, int maxDevs) {
+    *devCount = 0;
+    LoadConfigOnly(cfg);
+
+    // Back-compat: migrate any legacy devices[] embedded in config.json before overlaying devices.json
+    WCHAR cfgPath[MAX_PATH];
+    if (GetConfigFilePath(cfgPath, MAX_PATH, false)) {
+        std::string content;
+        if (ReadFileUtf8Shared(cfgPath, &content)) {
+            ParseDevicesFromJson(content.c_str(), content.size(), devs, devCount, maxDevs, false);
+        }
+    }
+
+    WCHAR devPath[MAX_PATH];
+    if (GetDevicesFilePath(devPath, MAX_PATH, false)) {
+        std::string content;
+        if (ReadFileUtf8Shared(devPath, &content)) {
+            ParseDevicesFromJson(content.c_str(), content.size(), devs, devCount, maxDevs, false);
+        }
+    }
+}
+
+bool SaveConfigAndDevices(const AppConfig* cfg, const PeripheralDevice* devs, int devCount) {
+    bool ok1 = SaveDevicesOnly(devs, devCount);
+    bool ok2 = SaveConfigOnly(cfg);
+    return ok1 && ok2;
+}
+
+bool LoadBatteryStats(PeripheralDevice* devs, int devCount) {
+    if (!devs || devCount <= 0) return true;
 
     for (int i = 0; i < devCount; i++) {
-        char escId[256], escDef[256], escCust[256];
-        EscapeJsonStringW(devs[i].persistentId, escId, sizeof(escId));
-        EscapeJsonStringW(devs[i].defaultName, escDef, sizeof(escDef));
-        EscapeJsonStringW(devs[i].customName, escCust, sizeof(escCust));
+        if (!devs[i].stats.statsLoaded) {
+            InitBatteryStatsTracker(&devs[i].stats);
+        }
+    }
 
+    WCHAR statsPath[MAX_PATH];
+    if (GetBatteryStatsFilePath(statsPath, MAX_PATH, false)) {
+        std::string content;
+        if (ReadFileUtf8Shared(statsPath, &content)) {
+            const char* buf = content.c_str();
+            const char* bufEnd = buf + content.size();
+            const char* devArr = FindJsonKey(buf, bufEnd, "devices");
+            if (devArr) {
+                const char* startBracket = strchr(devArr, '[');
+                if (startBracket && startBracket < bufEnd) {
+                    const char* endBracket = startBracket + 1;
+                    int bDepth = 1;
+                    bool inStr = false, esc = false;
+                    while (endBracket < bufEnd && bDepth > 0) {
+                        if (esc) esc = false;
+                        else if (*endBracket == '\\') esc = true;
+                        else if (*endBracket == '\"') inStr = !inStr;
+                        else if (!inStr) {
+                            if (*endBracket == '[') bDepth++;
+                            else if (*endBracket == ']') bDepth--;
+                        }
+                        if (bDepth > 0) endBracket++;
+                    }
+                    if (bDepth == 0) {
+                        const char* cur = startBracket + 1;
+                        while (cur < endBracket) {
+                            const char* objStart = strchr(cur, '{');
+                            if (!objStart || objStart >= endBracket) break;
+                            const char* p = objStart + 1;
+                            int depth = 1;
+                            inStr = false;
+                            esc = false;
+                            while (p < endBracket && depth > 0) {
+                                if (esc) esc = false;
+                                else if (*p == '\\') esc = true;
+                                else if (*p == '\"') inStr = !inStr;
+                                else if (!inStr) {
+                                    if (*p == '{') depth++;
+                                    else if (*p == '}') depth--;
+                                }
+                                p++;
+                            }
+                            if (depth != 0) break;
+                            const char* objEnd = p - 1;
+
+                            WCHAR id[128] = {0};
+                            if (ExtractJsonStringW(objStart, objEnd, "id", id, 128) && id[0] != L'\0') {
+                                for (int i = 0; i < devCount; i++) {
+                                    if (!devs[i].stats.statsLoaded && wcscmp(devs[i].persistentId, id) == 0) {
+                                        double ewma = 0.0;
+                                        ULONGLONG u64 = 0;
+                                        int anchorBat = -1;
+                                        if (ExtractJsonDouble(objStart, objEnd, "ewma_wall_sec_per_pct", &ewma) && isfinite(ewma) && ewma >= 30.0 && ewma <= 43200.0) {
+                                            devs[i].stats.ewmaWallSecPerPct = (float)ewma;
+                                        }
+                                        if (ExtractJsonUInt64(objStart, objEnd, "observed_pct", &u64)) {
+                                            devs[i].stats.observedPct = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                        }
+                                        if (ExtractJsonUInt64(objStart, objEnd, "tracked_span_sec", &u64)) {
+                                            devs[i].stats.trackedSpanSec = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                        }
+                                        if (ExtractJsonUInt64(objStart, objEnd, "awake_sec_since_charge", &u64)) {
+                                            devs[i].stats.awakeSecSinceCharge = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                        }
+                                        if (ExtractJsonUInt64(objStart, objEnd, "sleep_sec_since_charge", &u64)) {
+                                            devs[i].stats.sleepSecSinceCharge = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                        }
+                                        if (ExtractJsonInt(objStart, objEnd, "anchor_battery", &anchorBat) && anchorBat >= 0 && anchorBat <= 100) {
+                                            devs[i].stats.anchorBattery = (SHORT)anchorBat;
+                                        } else {
+                                            devs[i].stats.anchorBattery = -1;
+                                        }
+                                        if (ExtractJsonUInt64(objStart, objEnd, "segment_wall_sec", &u64)) {
+                                            devs[i].stats.segmentWallSec = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                        }
+                                        if (ExtractJsonUInt64(objStart, objEnd, "last_poll_unix", &u64)) {
+                                            devs[i].stats.lastPollUnix = u64;
+                                        }
+                                        devs[i].stats.prevBattery = (SHORT)((devs[i].currentBattery >= 0) ? devs[i].currentBattery : devs[i].lastBattery);
+                                        devs[i].stats.dirty = 0;
+                                        break;
+                                    }
+                                }
+                            }
+                            cur = objEnd + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < devCount; i++) {
+        if (!devs[i].stats.statsLoaded) {
+            devs[i].stats.prevBattery = (SHORT)((devs[i].currentBattery >= 0) ? devs[i].currentBattery : devs[i].lastBattery);
+            devs[i].stats.statsLoaded = 1;
+        }
+        devs[i].awakeSeconds = devs[i].stats.awakeSecSinceCharge;
+        devs[i].estimatedRemainingMinutes = ComputeEstimatedRemainingMinutes(&devs[i]);
+    }
+    return true;
+}
+
+bool SaveBatteryStats(const PeripheralDevice* devs, int devCount) {
+    WCHAR statsPath[MAX_PATH];
+    if (!GetBatteryStatsFilePath(statsPath, MAX_PATH, true)) return false;
+
+    struct StatsEntry {
+        WCHAR id[128];
+        double ewma;
+        DWORD observedPct;
+        DWORD trackedSpanSec;
+        DWORD awakeSec;
+        DWORD sleepSec;
+        int anchorBattery;
+        DWORD segmentWallSec;
+        ULONGLONG lastPollUnix;
+        char firstSeenUtc[40];
+        char lastUpdatedUtc[40];
+    };
+
+    StatsEntry entries[MAX_TRACKED_DEVICES * 2];
+    int entryCount = 0;
+
+    char nowUtc[40];
+    FormatUtcIso8601Now(nowUtc, sizeof(nowUtc));
+
+    // Read existing file transiently to preserve first_seen_utc and entries absent from devs (e.g. CLEAR_DEVICES)
+    {
+        std::string existing;
+        if (ReadFileUtf8Shared(statsPath, &existing)) {
+            const char* buf = existing.c_str();
+            const char* bufEnd = buf + existing.size();
+            const char* devArr = FindJsonKey(buf, bufEnd, "devices");
+            if (devArr) {
+                const char* startBracket = strchr(devArr, '[');
+                if (startBracket && startBracket < bufEnd) {
+                    const char* endBracket = startBracket + 1;
+                    int bDepth = 1;
+                    bool inStr = false, esc = false;
+                    while (endBracket < bufEnd && bDepth > 0) {
+                        if (esc) esc = false;
+                        else if (*endBracket == '\\') esc = true;
+                        else if (*endBracket == '\"') inStr = !inStr;
+                        else if (!inStr) {
+                            if (*endBracket == '[') bDepth++;
+                            else if (*endBracket == ']') bDepth--;
+                        }
+                        if (bDepth > 0) endBracket++;
+                    }
+                    if (bDepth == 0) {
+                        const char* cur = startBracket + 1;
+                        while (cur < endBracket && entryCount < MAX_TRACKED_DEVICES * 2) {
+                            const char* objStart = strchr(cur, '{');
+                            if (!objStart || objStart >= endBracket) break;
+                            const char* p = objStart + 1;
+                            int depth = 1;
+                            inStr = false;
+                            esc = false;
+                            while (p < endBracket && depth > 0) {
+                                if (esc) esc = false;
+                                else if (*p == '\\') esc = true;
+                                else if (*p == '\"') inStr = !inStr;
+                                else if (!inStr) {
+                                    if (*p == '{') depth++;
+                                    else if (*p == '}') depth--;
+                                }
+                                p++;
+                            }
+                            if (depth != 0) break;
+                            const char* objEnd = p - 1;
+
+                            StatsEntry* e = &entries[entryCount];
+                            memset(e, 0, sizeof(StatsEntry));
+                            e->anchorBattery = -1;
+                            if (ExtractJsonStringW(objStart, objEnd, "id", e->id, 128) && e->id[0] != L'\0') {
+                                ULONGLONG u64 = 0;
+                                ExtractJsonDouble(objStart, objEnd, "ewma_wall_sec_per_pct", &e->ewma);
+                                if (ExtractJsonUInt64(objStart, objEnd, "observed_pct", &u64)) e->observedPct = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                if (ExtractJsonUInt64(objStart, objEnd, "tracked_span_sec", &u64)) e->trackedSpanSec = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                if (ExtractJsonUInt64(objStart, objEnd, "awake_sec_since_charge", &u64)) e->awakeSec = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                if (ExtractJsonUInt64(objStart, objEnd, "sleep_sec_since_charge", &u64)) e->sleepSec = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                ExtractJsonInt(objStart, objEnd, "anchor_battery", &e->anchorBattery);
+                                if (ExtractJsonUInt64(objStart, objEnd, "segment_wall_sec", &u64)) e->segmentWallSec = (u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)u64;
+                                ExtractJsonUInt64(objStart, objEnd, "last_poll_unix", &e->lastPollUnix);
+                                ExtractJsonStringA(objStart, objEnd, "first_seen_utc", e->firstSeenUtc, sizeof(e->firstSeenUtc));
+                                ExtractJsonStringA(objStart, objEnd, "last_updated_utc", e->lastUpdatedUtc, sizeof(e->lastUpdatedUtc));
+                                entryCount++;
+                            }
+                            cur = objEnd + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Overlay current tracked devices
+    for (int i = 0; i < devCount; i++) {
+        if (devs[i].persistentId[0] == L'\0') continue;
+        const BatteryStatsTracker* st = &devs[i].stats;
+        bool hasState = (st->lastPollUnix > 0 || st->observedPct > 0 || st->trackedSpanSec > 0 ||
+                         st->awakeSecSinceCharge > 0 || st->sleepSecSinceCharge > 0 || st->anchorBattery >= 0);
+        if (!hasState) continue;
+
+        int match = -1;
+        for (int e = 0; e < entryCount; e++) {
+            if (wcscmp(entries[e].id, devs[i].persistentId) == 0) {
+                match = e;
+                break;
+            }
+        }
+        if (match < 0) {
+            if (entryCount >= MAX_TRACKED_DEVICES * 2) continue;
+            match = entryCount++;
+            memset(&entries[match], 0, sizeof(StatsEntry));
+            wcsncpy_s(entries[match].id, 128, devs[i].persistentId, _TRUNCATE);
+            strcpy_s(entries[match].firstSeenUtc, sizeof(entries[match].firstSeenUtc), nowUtc);
+        } else if (entries[match].firstSeenUtc[0] == '\0') {
+            strcpy_s(entries[match].firstSeenUtc, sizeof(entries[match].firstSeenUtc), nowUtc);
+        }
+
+        entries[match].ewma = (isfinite((double)st->ewmaWallSecPerPct) && st->ewmaWallSecPerPct >= 0.0f && st->ewmaWallSecPerPct <= 43200.0f)
+            ? (double)st->ewmaWallSecPerPct : 0.0;
+        entries[match].observedPct = st->observedPct;
+        entries[match].trackedSpanSec = st->trackedSpanSec;
+        entries[match].awakeSec = st->awakeSecSinceCharge;
+        entries[match].sleepSec = st->sleepSecSinceCharge;
+        entries[match].anchorBattery = (int)st->anchorBattery;
+        entries[match].segmentWallSec = st->segmentWallSec;
+        entries[match].lastPollUnix = st->lastPollUnix;
+        strcpy_s(entries[match].lastUpdatedUtc, sizeof(entries[match].lastUpdatedUtc), nowUtc);
+    }
+
+    if (entryCount == 0) return true;
+
+    std::string json;
+    json.reserve((size_t)entryCount * 320 + 64);
+    json += "{\n  \"schema_version\": 1,\n  \"devices\": [\n";
+
+    char line[1024];
+    for (int e = 0; e < entryCount; e++) {
+        char escId[256], escFirst[64], escLast[64];
+        EscapeJsonStringW(entries[e].id, escId, sizeof(escId));
+        EscapeJsonStringA(entries[e].firstSeenUtc, escFirst, sizeof(escFirst));
+        EscapeJsonStringA(entries[e].lastUpdatedUtc, escLast, sizeof(escLast));
+
+        if (!isfinite(entries[e].ewma) || entries[e].ewma < 0.0 || entries[e].ewma > 43200.0) {
+            entries[e].ewma = 0.0;
+        }
         sprintf_s(line, sizeof(line),
             "    {\n"
             "      \"id\": \"%s\",\n"
-            "      \"protocol\": \"%s\",\n"
-            "      \"pid\": \"0x%04X\",\n"
-            "      \"type\": \"%s\",\n"
-            "      \"defaultName\": \"%s\",\n"
-            "      \"customName\": \"%s\",\n"
-            "      \"isIgnored\": %s,\n"
-            "      \"isHidden\": %s,\n"
-            "      \"lastBattery\": %d\n"
+            "      \"ewma_wall_sec_per_pct\": %.2f,\n"
+            "      \"observed_pct\": %lu,\n"
+            "      \"tracked_span_sec\": %lu,\n"
+            "      \"awake_sec_since_charge\": %lu,\n"
+            "      \"sleep_sec_since_charge\": %lu,\n"
+            "      \"anchor_battery\": %d,\n"
+            "      \"segment_wall_sec\": %lu,\n"
+            "      \"last_poll_unix\": %llu,\n"
+            "      \"first_seen_utc\": \"%s\",\n"
+            "      \"last_updated_utc\": \"%s\"\n"
             "    }%s\n",
-            escId, GetProtocolString(devs[i].protocol), devs[i].productId,
-            GetDeviceTypeString(devs[i].type), escDef, escCust,
-            devs[i].isIgnored ? "true" : "false",
-            devs[i].isHidden ? "true" : "false",
-            devs[i].lastBattery,
-            (i + 1 < devCount) ? "," : ""
+            escId,
+            entries[e].ewma,
+            entries[e].observedPct,
+            entries[e].trackedSpanSec,
+            entries[e].awakeSec,
+            entries[e].sleepSec,
+            entries[e].anchorBattery,
+            entries[e].segmentWallSec,
+            entries[e].lastPollUnix,
+            escFirst,
+            escLast,
+            (e + 1 < entryCount) ? "," : ""
         );
-        cfgJson += line;
+        json += line;
     }
-    cfgJson += "  ]\n}\n";
+    json += "  ]\n}\n";
 
-    bool ok1 = WriteFileAtomicW(devPath, devJson.c_str(), (DWORD)devJson.size());
-    bool ok2 = WriteFileAtomicW(cfgPath, cfgJson.c_str(), (DWORD)cfgJson.size());
-    return ok1 && ok2;
+    return WriteFileAtomicW(statsPath, json.c_str(), (DWORD)json.size());
 }
 
 std::string BuildStateJson(
@@ -900,12 +1251,17 @@ std::string BuildStateJson(
         if (devs[i].lastBattery >= 0) sprintf_s(lastBatStr, sizeof(lastBatStr), "%d", devs[i].lastBattery);
         else strcpy_s(lastBatStr, sizeof(lastBatStr), "null");
 
+        char estRemStr[16];
+        if (devs[i].estimatedRemainingMinutes >= 0) sprintf_s(estRemStr, sizeof(estRemStr), "%d", devs[i].estimatedRemainingMinutes);
+        else strcpy_s(estRemStr, sizeof(estRemStr), "null");
+
         sprintf_s(item, sizeof(item),
             "%s{\"id\":\"%s\",\"container_id\":\"%s\",\"protocol\":\"%s\","
             "\"vendor_id\":\"0x%04X\",\"product_id\":\"0x%04X\",\"type\":\"%s\","
             "\"default_name\":\"%s\",\"custom_name\":\"%s\",\"display_name\":\"%s\","
             "\"battery\":%s,\"last_battery\":%s,\"charging\":\"%s\",\"state\":\"%s\","
-            "\"is_connected\":%s,\"is_cached\":%s,\"is_ignored\":%s,\"is_hidden\":%s}",
+            "\"is_connected\":%s,\"is_cached\":%s,\"is_ignored\":%s,\"is_hidden\":%s,"
+            "\"awake_seconds\":%lu,\"estimated_remaining_minutes\":%s}",
             (i > 0) ? "," : "",
             escId, escCont, GetProtocolString(devs[i].protocol),
             devs[i].vendorId, devs[i].productId,
@@ -917,7 +1273,9 @@ std::string BuildStateJson(
             devs[i].isConnected ? "true" : "false",
             devs[i].isCached ? "true" : "false",
             devs[i].isIgnored ? "true" : "false",
-            devs[i].isHidden ? "true" : "false"
+            devs[i].isHidden ? "true" : "false",
+            devs[i].awakeSeconds,
+            estRemStr
         );
         out += item;
     }

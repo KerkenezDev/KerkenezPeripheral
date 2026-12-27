@@ -14,8 +14,8 @@
 #include <windows.h>
 #include <string>
 
-#define APP_VERSION_A "0.5.0"
-#define APP_VERSION_W L"0.5.0"
+#define APP_VERSION_A "0.6.0"
+#define APP_VERSION_W L"0.6.0"
 
 #define APP_TITLE L"KerkenezPeripheral"
 #define WINDOW_CLASS L"KerkenezPeripheralNativeTrayClass"
@@ -62,6 +62,25 @@ enum ChargingState {
     CHARGING_CHARGING = 1
 };
 
+struct BatteryStatsTracker {
+    float ewmaWallSecPerPct;       // 0.0f until first committed sample
+    DWORD observedPct;             // cumulative valid discharge %
+    DWORD trackedSpanSec;          // cumulative valid discharge/sleep wall-clock sec
+    DWORD awakeSecSinceCharge;     // cumulative awake sec since last charge
+    DWORD sleepSecSinceCharge;     // cumulative sleep sec since last charge
+    DWORD segmentWallSec;          // active anchor segment wall-clock sec
+    DWORD segmentAwakeSec;         // active anchor segment awake sec
+    DWORD disconnectSec;           // consecutive disconnected sec (re-anchor > 1800s)
+    ULONGLONG lastPollUnix;        // Unix epoch seconds of last processed poll
+    ULONGLONG lastFlushUnix;       // Unix epoch seconds of last stats disk flush (RAM only)
+    SHORT anchorBattery;           // -1 if unanchored, else 0..100
+    SHORT prevBattery;             // -1 if unknown, else 0..100
+    BYTE chargeJumpStreak;         // consecutive polls with +2% jump under CHARGING_UNKNOWN
+    BYTE statsLoaded;              // 1 once seeded/initialized
+    BYTE dirty;                    // 1 when a sample committed or reset needs disk flush
+    BYTE pad;
+};
+
 struct PeripheralDevice {
     WCHAR persistentId[128];
     WCHAR containerId[64];
@@ -85,6 +104,9 @@ struct PeripheralDevice {
     bool lowAlertFired;
     bool isIgnored;
     bool isHidden;
+    BatteryStatsTracker stats;
+    DWORD awakeSeconds;
+    int estimatedRemainingMinutes;
     WCHAR queryPath[512];
     WCHAR candidatePaths[MAX_CANDIDATE_PATHS][512];
     int candidatePathCount;
@@ -128,6 +150,10 @@ void EscapeJsonStringA(const char* src, char* dst, size_t dstMax);
 std::string WideToUtf8(const WCHAR* src);
 std::wstring Utf8ToWide(const char* src);
 void FormatUtcIso8601Now(char* outBuf, size_t maxLen);
+ULONGLONG GetUtcUnixSecondsNow();
+void InitBatteryStatsTracker(BatteryStatsTracker* st);
+bool IsBatteryEstimateReady(const BatteryStatsTracker* st);
+int ComputeEstimatedRemainingMinutes(const PeripheralDevice* dev);
 
 // HID / BLE discovery & query (implemented in peripheral_hid.cpp)
 void DiscoverAllPeripherals(PeripheralDevice* outDevs, int* outCount, int maxDevs);
@@ -139,6 +165,7 @@ bool GetConfigDirectory(WCHAR* outDir, DWORD maxLen, bool createIfMissing);
 bool GetDevicesFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
 bool GetConfigFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
 bool GetStateFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
+bool GetBatteryStatsFilePath(WCHAR* outPath, DWORD maxLen, bool createDir);
 
 void TrimWorkingSetMemory();
 bool GetSuiteCliBinDir(WCHAR* outDir, DWORD maxLen);
@@ -153,8 +180,13 @@ void MigrateLegacyAutoStartIfNeeded(const WCHAR* currentExePath);
 bool SetAutoStartEnabled(bool enable, const WCHAR* exePath);
 
 bool WriteFileAtomicW(const WCHAR* targetPath, const char* data, DWORD byteLen);
+bool LoadConfigOnly(AppConfig* cfg);
+bool SaveConfigOnly(const AppConfig* cfg);
+bool SaveDevicesOnly(const PeripheralDevice* devs, int devCount);
 void LoadConfigAndDevices(AppConfig* cfg, PeripheralDevice* devs, int* devCount, int maxDevs);
 bool SaveConfigAndDevices(const AppConfig* cfg, const PeripheralDevice* devs, int devCount);
+bool LoadBatteryStats(PeripheralDevice* devs, int devCount);
+bool SaveBatteryStats(const PeripheralDevice* devs, int devCount);
 
 std::string BuildStateJson(
     const AppConfig* cfg,

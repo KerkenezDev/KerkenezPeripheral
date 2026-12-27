@@ -147,6 +147,9 @@ static void InitPeripheralDevice(PeripheralDevice* dev) {
     dev->currentBattery = -1;
     dev->lastBattery = -1;
     dev->chargingState = CHARGING_UNKNOWN;
+    InitBatteryStatsTracker(&dev->stats);
+    dev->awakeSeconds = 0;
+    dev->estimatedRemainingMinutes = -1;
 }
 
 static bool IsHeadsetPid(USHORT pid) {

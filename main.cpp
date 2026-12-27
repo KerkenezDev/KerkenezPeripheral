@@ -37,16 +37,240 @@ static AppConfig g_config = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT
 static PeripheralDevice g_devices[MAX_TRACKED_DEVICES];
 static int g_deviceCount = 0;
 static char g_lastUpdatedUtc[40] = {0};
+static bool g_shutdownFlushed = false;
 
-static void PersistAllStateLocked() {
+static DWORD SaturatingAddDword(DWORD cur, ULONGLONG add) {
+    ULONGLONG sum = (ULONGLONG)cur + add;
+    return (sum > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (DWORD)sum;
+}
+
+static bool IsDevicesMetadataChanged(const PeripheralDevice* oldDevs, int oldCount, const PeripheralDevice* newDevs, int newCount) {
+    if (oldCount != newCount) return true;
+    for (int i = 0; i < newCount; i++) {
+        const PeripheralDevice* a = &oldDevs[i];
+        const PeripheralDevice* b = &newDevs[i];
+        if (wcscmp(a->persistentId, b->persistentId) != 0) return true;
+        if (wcscmp(a->containerId, b->containerId) != 0) return true;
+        if (a->protocol != b->protocol) return true;
+        if (a->productId != b->productId) return true;
+        if (a->type != b->type) return true;
+        if (wcscmp(a->defaultName, b->defaultName) != 0) return true;
+        if (wcscmp(a->customName, b->customName) != 0) return true;
+        if (a->isIgnored != b->isIgnored) return true;
+        if (a->isHidden != b->isHidden) return true;
+        if (a->lastBattery != b->lastBattery) return true;
+        if (a->isConnected != b->isConnected) return true;
+    }
+    return false;
+}
+
+static bool IsStateSnapshotChanged(const PeripheralDevice* oldDevs, int oldCount, const PeripheralDevice* newDevs, int newCount, bool devicesDirty) {
+    if (devicesDirty || oldCount != newCount) return true;
+    for (int i = 0; i < newCount; i++) {
+        const PeripheralDevice* a = &oldDevs[i];
+        const PeripheralDevice* b = &newDevs[i];
+        if (a->currentBattery != b->currentBattery) return true;
+        if (a->chargingState != b->chargingState) return true;
+        if (a->isCached != b->isCached) return true;
+        if (a->estimatedRemainingMinutes != b->estimatedRemainingMinutes) return true;
+    }
+    return false;
+}
+
+static void UpdateDeviceBatteryStats(PeripheralDevice* dev, ULONGLONG nowUnix, DWORD refreshIntervalMs) {
+    BatteryStatsTracker* st = &dev->stats;
+    if (!st->statsLoaded) {
+        InitBatteryStatsTracker(st);
+        st->statsLoaded = 1;
+    }
+
+    ULONGLONG dt = 0;
+    bool clockSteppedBack = false;
+    if (st->lastPollUnix > 0) {
+        if (nowUnix > st->lastPollUnix) {
+            dt = nowUnix - st->lastPollUnix;
+        } else if (st->lastPollUnix - nowUnix > 60ULL) {
+            clockSteppedBack = true;
+        }
+    }
+    st->lastPollUnix = nowUnix;
+
+    ULONGLONG maxGapSec = ((ULONGLONG)(refreshIntervalMs / 1000u)) * 3ULL;
+    if (maxGapSec < 86400ULL) maxGapSec = 86400ULL;
+
+    int curBat = dev->currentBattery;
+    bool isConnected = dev->isConnected;
+    bool isCached = dev->isCached;
+    bool isCharging = (dev->chargingState == CHARGING_CHARGING);
+    bool unknownCharging = (dev->chargingState == CHARGING_UNKNOWN);
+
+    // Clock jumped backward > 60s: re-anchor cleanly
+    if (clockSteppedBack) {
+        st->anchorBattery = (isConnected && !isCharging && !isCached && curBat >= 0 && !(unknownCharging && curBat == 100))
+            ? (SHORT)curBat : (SHORT)-1;
+        st->segmentWallSec = 0;
+        st->segmentAwakeSec = 0;
+        st->disconnectSec = 0;
+        st->chargeJumpStreak = 0;
+        if (curBat >= 0) st->prevBattery = (SHORT)curBat;
+        dev->awakeSeconds = st->awakeSecSinceCharge;
+        dev->estimatedRemainingMinutes = ComputeEstimatedRemainingMinutes(dev);
+        return;
+    }
+
+    // Offline / drawer gap guardrail: do not count long gaps as drain; re-anchor cleanly
+    if (dt > maxGapSec) {
+        if (isConnected && curBat >= 0 && (isCharging || (st->prevBattery >= 0 && curBat >= st->prevBattery + 3))) {
+            st->awakeSecSinceCharge = 0;
+            st->sleepSecSinceCharge = 0;
+            st->dirty = 1;
+        }
+        st->anchorBattery = (isConnected && !isCharging && !isCached && curBat >= 0 && !(unknownCharging && curBat == 100))
+            ? (SHORT)curBat : (SHORT)-1;
+        st->segmentWallSec = 0;
+        st->segmentAwakeSec = 0;
+        st->disconnectSec = 0;
+        st->chargeJumpStreak = 0;
+        if (isConnected && curBat >= 0) st->prevBattery = (SHORT)curBat;
+        dev->awakeSeconds = st->awakeSecSinceCharge;
+        dev->estimatedRemainingMinutes = ComputeEstimatedRemainingMinutes(dev);
+        return;
+    }
+
+    // Disconnected (!isConnected): pause tracking; re-anchor after >30 min disconnected
+    if (!isConnected) {
+        st->disconnectSec = SaturatingAddDword(st->disconnectSec, dt);
+        if (st->disconnectSec > 1800u) {
+            st->anchorBattery = -1;
+            st->segmentWallSec = 0;
+            st->segmentAwakeSec = 0;
+        }
+        st->chargeJumpStreak = 0;
+        dev->awakeSeconds = st->awakeSecSinceCharge;
+        dev->estimatedRemainingMinutes = -1;
+        return;
+    }
+    st->disconnectSec = 0;
+
+    // Flicker-safe universal charge detection
+    bool chargeDetected = false;
+    if (isCharging) {
+        chargeDetected = true;
+        st->chargeJumpStreak = 0;
+    } else if (unknownCharging && !isCached && curBat >= 0 && st->prevBattery >= 0) {
+        int jump = curBat - (int)st->prevBattery;
+        if (jump >= 3) {
+            chargeDetected = true;
+            st->chargeJumpStreak = 0;
+        } else if (jump >= 2) {
+            st->chargeJumpStreak++;
+            if (st->chargeJumpStreak >= 2) {
+                chargeDetected = true;
+                st->chargeJumpStreak = 0;
+            }
+        } else {
+            st->chargeJumpStreak = 0;
+        }
+    } else {
+        st->chargeJumpStreak = 0;
+    }
+
+    if (chargeDetected) {
+        if (st->awakeSecSinceCharge > 0 || st->sleepSecSinceCharge > 0 || st->segmentWallSec > 0 || st->anchorBattery >= 0) {
+            st->dirty = 1;
+        }
+        st->awakeSecSinceCharge = 0;
+        st->sleepSecSinceCharge = 0;
+        st->segmentWallSec = 0;
+        st->segmentAwakeSec = 0;
+        st->anchorBattery = -1;
+        if (curBat >= 0) st->prevBattery = (SHORT)curBat;
+        dev->awakeSeconds = 0;
+        dev->estimatedRemainingMinutes = -1;
+        return;
+    }
+
+    // 100% plateau guardrail for CHARGING_UNKNOWN devices (e.g. Razer headsets sitting plugged in at 100%)
+    if (unknownCharging && !isCached && curBat == 100) {
+        st->anchorBattery = -1;
+        st->segmentWallSec = 0;
+        st->segmentAwakeSec = 0;
+        st->prevBattery = 100;
+        dev->awakeSeconds = st->awakeSecSinceCharge;
+        dev->estimatedRemainingMinutes = ComputeEstimatedRemainingMinutes(dev);
+        return;
+    }
+
+    if (curBat < 0) {
+        if (isCached) {
+            st->sleepSecSinceCharge = SaturatingAddDword(st->sleepSecSinceCharge, dt);
+        }
+        dev->awakeSeconds = st->awakeSecSinceCharge;
+        dev->estimatedRemainingMinutes = ComputeEstimatedRemainingMinutes(dev);
+        return;
+    }
+
+    // Accumulate awake/sleep duration
+    if (!isCached) {
+        st->awakeSecSinceCharge = SaturatingAddDword(st->awakeSecSinceCharge, dt);
+        st->segmentAwakeSec = SaturatingAddDword(st->segmentAwakeSec, dt);
+    } else {
+        st->sleepSecSinceCharge = SaturatingAddDword(st->sleepSecSinceCharge, dt);
+    }
+
+    // Anchor and coarse-step safe EWMA rate sampling
+    if (st->anchorBattery < 0) {
+        st->anchorBattery = (SHORT)curBat;
+        st->segmentWallSec = 0;
+        st->segmentAwakeSec = 0;
+    } else {
+        st->segmentWallSec = SaturatingAddDword(st->segmentWallSec, dt);
+        st->trackedSpanSec = SaturatingAddDword(st->trackedSpanSec, dt);
+
+        int delta = (int)st->anchorBattery - curBat;
+        if ((delta >= 2 && delta <= 15) || (delta == 1 && st->segmentWallSec >= 600u)) {
+            double sampleSecPerPct = (double)st->segmentWallSec / (double)delta;
+            if (sampleSecPerPct < 30.0) sampleSecPerPct = 30.0;
+            if (sampleSecPerPct > 43200.0) sampleSecPerPct = 43200.0;
+            if (st->ewmaWallSecPerPct <= 0.0f) {
+                st->ewmaWallSecPerPct = (float)sampleSecPerPct;
+            } else {
+                st->ewmaWallSecPerPct = (float)(0.88 * (double)st->ewmaWallSecPerPct + 0.12 * sampleSecPerPct);
+            }
+            st->observedPct = SaturatingAddDword(st->observedPct, (ULONGLONG)delta);
+            st->anchorBattery = (SHORT)curBat;
+            st->segmentWallSec = 0;
+            st->segmentAwakeSec = 0;
+            st->dirty = 1;
+        } else if (delta > 15) {
+            // Sudden huge drop: re-anchor cleanly instead of poisoning EWMA
+            st->anchorBattery = (SHORT)curBat;
+            st->segmentWallSec = 0;
+            st->segmentAwakeSec = 0;
+        }
+    }
+
+    // Keep pre-jump prevBattery while evaluating a +2% streak on Poll 1
+    if (st->chargeJumpStreak == 0) {
+        st->prevBattery = (SHORT)curBat;
+    }
+    dev->awakeSeconds = st->awakeSecSinceCharge;
+    dev->estimatedRemainingMinutes = ComputeEstimatedRemainingMinutes(dev);
+}
+
+static void PersistDevicesAndStateLocked() {
     FormatUtcIso8601Now(g_lastUpdatedUtc, sizeof(g_lastUpdatedUtc));
-    SaveConfigAndDevices(&g_config, g_devices, g_deviceCount);
+    SaveDevicesOnly(g_devices, g_deviceCount);
     SaveStateSnapshot(&g_config, g_devices, g_deviceCount, GetCurrentProcessId(), g_lastUpdatedUtc);
 }
 
-static void PersistAllState() {
+static void FlushAllOnShutdown() {
+    if (g_shutdownFlushed) return;
+    g_shutdownFlushed = true;
     EnterCriticalSection(&g_deviceLock);
-    PersistAllStateLocked();
+    FormatUtcIso8601Now(g_lastUpdatedUtc, sizeof(g_lastUpdatedUtc));
+    SaveStateSnapshot(&g_config, g_devices, g_deviceCount, GetCurrentProcessId(), g_lastUpdatedUtc);
+    SaveBatteryStats(g_devices, g_deviceCount);
     LeaveCriticalSection(&g_deviceLock);
 }
 
@@ -93,8 +317,12 @@ static unsigned __stdcall RefreshThreadProc(void* lpParam) {
     // Poll hardware outside lock so IPC & flyout stay responsive
     PollAllPeripherals(snapshot, &snapshotCount, MAX_TRACKED_DEVICES);
 
+    bool flushedStats = false;
+    ULONGLONG nowUnix = GetUtcUnixSecondsNow();
+
     EnterCriticalSection(&g_deviceLock);
-    // Preserve any concurrent rename/ignore/hide edits made during poll
+    // Preserve any concurrent rename/ignore/hide edits and tracker POD state made during poll
+    bool anyUnloaded = false;
     for (int i = 0; i < snapshotCount; i++) {
         for (int g = 0; g < g_deviceCount; g++) {
             if (wcscmp(snapshot[i].persistentId, g_devices[g].persistentId) == 0) {
@@ -102,16 +330,60 @@ static unsigned __stdcall RefreshThreadProc(void* lpParam) {
                 snapshot[i].isIgnored = g_devices[g].isIgnored;
                 snapshot[i].isHidden = g_devices[g].isHidden;
                 snapshot[i].lowAlertFired = g_devices[g].lowAlertFired;
+                snapshot[i].stats = g_devices[g].stats;
                 break;
             }
         }
+        if (!snapshot[i].stats.statsLoaded) anyUnloaded = true;
     }
+
+    if (anyUnloaded) {
+        LoadBatteryStats(snapshot, snapshotCount);
+    }
+
+    for (int i = 0; i < snapshotCount; i++) {
+        UpdateDeviceBatteryStats(&snapshot[i], nowUnix, g_config.refreshIntervalMs);
+    }
+
+    bool devicesDirty = IsDevicesMetadataChanged(g_devices, g_deviceCount, snapshot, snapshotCount);
+    bool stateDirty = IsStateSnapshotChanged(g_devices, g_deviceCount, snapshot, snapshotCount, devicesDirty);
+
     g_deviceCount = snapshotCount;
     if (snapshotCount > 0) {
         memcpy(g_devices, snapshot, sizeof(PeripheralDevice) * snapshotCount);
     }
-    PersistAllStateLocked();
+    FormatUtcIso8601Now(g_lastUpdatedUtc, sizeof(g_lastUpdatedUtc));
+
+    if (devicesDirty) {
+        SaveDevicesOnly(g_devices, g_deviceCount);
+    }
+    if (stateDirty) {
+        SaveStateSnapshot(&g_config, g_devices, g_deviceCount, GetCurrentProcessId(), g_lastUpdatedUtc);
+    }
+
+    // Throttled battery_stats.json flush (at most once per 30 min when dirty)
+    bool shouldFlushStats = false;
+    for (int i = 0; i < g_deviceCount; i++) {
+        const BatteryStatsTracker* st = &g_devices[i].stats;
+        if (st->dirty && (st->lastFlushUnix == 0 || (nowUnix >= st->lastFlushUnix && nowUnix - st->lastFlushUnix >= 1800ULL))) {
+            shouldFlushStats = true;
+            break;
+        }
+    }
+    if (shouldFlushStats) {
+        if (SaveBatteryStats(g_devices, g_deviceCount)) {
+            for (int i = 0; i < g_deviceCount; i++) {
+                g_devices[i].stats.dirty = 0;
+                g_devices[i].stats.lastFlushUnix = nowUnix;
+            }
+            flushedStats = true;
+        }
+    }
     LeaveCriticalSection(&g_deviceLock);
+
+    if (flushedStats) {
+        TrimWorkingSetMemory();
+    }
 
     InterlockedExchange(&g_isRefreshing, 0);
     if (g_refreshDoneEvent) SetEvent(g_refreshDoneEvent);
@@ -281,15 +553,18 @@ static std::string OnIpcRefresh(void* ctx) {
 static std::string OnIpcConfigReload(void* ctx) {
     (void)ctx;
     AppConfig loadedCfg = { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_LOW_ALERT_PCT, THEME_SYSTEM };
-    PeripheralDevice dummyDevs[MAX_TRACKED_DEVICES];
-    int dummyCount = 0;
-    LoadConfigAndDevices(&loadedCfg, dummyDevs, &dummyCount, MAX_TRACKED_DEVICES);
+    LoadConfigOnly(&loadedCfg);
 
     EnterCriticalSection(&g_deviceLock);
+    bool changed = (g_config.refreshIntervalMs != loadedCfg.refreshIntervalMs ||
+                    g_config.lowAlertPct != loadedCfg.lowAlertPct ||
+                    g_config.themeMode != loadedCfg.themeMode);
     g_config.refreshIntervalMs = loadedCfg.refreshIntervalMs;
     g_config.lowAlertPct = loadedCfg.lowAlertPct;
     g_config.themeMode = loadedCfg.themeMode;
-    SaveStateSnapshot(&g_config, g_devices, g_deviceCount, GetCurrentProcessId(), g_lastUpdatedUtc);
+    if (changed) {
+        SaveStateSnapshot(&g_config, g_devices, g_deviceCount, GetCurrentProcessId(), g_lastUpdatedUtc);
+    }
     LeaveCriticalSection(&g_deviceLock);
 
     if (g_hWnd) {
@@ -321,7 +596,7 @@ static void OnIpcRename(void* ctx, const char* idUtf8, const char* nameUtf8) {
             } else {
                 wcsncpy_s(g_devices[i].customName, 128, trimmed, _TRUNCATE);
             }
-            PersistAllStateLocked();
+            PersistDevicesAndStateLocked();
             break;
         }
     }
@@ -341,7 +616,8 @@ static void OnIpcToggleIgnore(void* ctx, const char* idUtf8) {
     for (int i = 0; i < g_deviceCount; i++) {
         if (wcscmp(g_devices[i].persistentId, persistentId.c_str()) == 0) {
             g_devices[i].isIgnored = !g_devices[i].isIgnored;
-            PersistAllStateLocked();
+            g_devices[i].estimatedRemainingMinutes = ComputeEstimatedRemainingMinutes(&g_devices[i]);
+            PersistDevicesAndStateLocked();
             break;
         }
     }
@@ -361,7 +637,7 @@ static void OnIpcSetHidden(void* ctx, const char* idUtf8, bool hidden) {
     for (int i = 0; i < g_deviceCount; i++) {
         if (wcscmp(g_devices[i].persistentId, persistentId.c_str()) == 0) {
             g_devices[i].isHidden = hidden;
-            PersistAllStateLocked();
+            PersistDevicesAndStateLocked();
             break;
         }
     }
@@ -377,7 +653,8 @@ static void OnIpcClearDevices(void* ctx) {
     EnterCriticalSection(&g_deviceLock);
     g_deviceCount = 0;
     memset(g_devices, 0, sizeof(g_devices));
-    PersistAllStateLocked();
+    // Intentionally preserve battery_stats.json so re-discovered devices keep their learned rate
+    PersistDevicesAndStateLocked();
     LeaveCriticalSection(&g_deviceLock);
 
     if (g_hWnd) {
@@ -468,12 +745,19 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
         }
+        case WM_ENDSESSION: {
+            if (wParam != 0) {
+                FlushAllOnShutdown();
+            }
+            return 0;
+        }
         case WM_CLOSE: {
             DestroyWindow(hWnd);
             break;
         }
         case WM_DESTROY: {
             KillTimer(hWnd, TIMER_ID_REFRESH);
+            FlushAllOnShutdown();
             HWND hFly = FindWindowW(FLYOUT_WINDOW_CLASS, NULL);
             if (hFly) {
                 PostMessageW(hFly, WM_CLOSE, 0, 0);
@@ -544,6 +828,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     g_refreshDoneEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
 
     LoadConfigAndDevices(&g_config, g_devices, &g_deviceCount, MAX_TRACKED_DEVICES);
+    LoadBatteryStats(g_devices, g_deviceCount);
     FormatUtcIso8601Now(g_lastUpdatedUtc, sizeof(g_lastUpdatedUtc));
 
     WNDCLASSEXW wc = {0};

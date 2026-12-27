@@ -967,6 +967,49 @@ struct FlyoutApp {
         return theme.statusGood;
     }
 
+    static bool FormatAwakeDurationW(DWORD sec, WCHAR* out, size_t maxLen) {
+        if (!out || maxLen == 0) return false;
+        out[0] = L'\0';
+        if (sec < 60u) return false;
+        if (sec < 3600u) {
+            swprintf_s(out, maxLen, L"%lum", (unsigned long)(sec / 60u));
+        } else if (sec < 86400u) {
+            swprintf_s(out, maxLen, L"%luh", (unsigned long)(sec / 3600u));
+        } else {
+            unsigned long days = (unsigned long)(sec / 86400u);
+            unsigned long hrs = (unsigned long)((sec % 86400u) / 3600u);
+            if (hrs > 0) swprintf_s(out, maxLen, L"%lud %luh", days, hrs);
+            else swprintf_s(out, maxLen, L"%lud", days);
+        }
+        return true;
+    }
+
+    static void FormatEstimatedRemainingW(int minutes, WCHAR* out, size_t maxLen) {
+        if (!out || maxLen == 0) return;
+        if (minutes < 0) {
+            wcscpy_s(out, maxLen, L"~");
+            return;
+        }
+        if (minutes >= 1440) {
+            int days = (minutes + 720) / 1440;
+            if (days < 1) days = 1;
+            if (days == 1) wcscpy_s(out, maxLen, L"~1 day");
+            else swprintf_s(out, maxLen, L"~%d days", days);
+            return;
+        }
+        if (minutes >= 60) {
+            int hrs = (minutes + 30) / 60;
+            if (hrs >= 24) { wcscpy_s(out, maxLen, L"~1 day"); return; }
+            if (hrs <= 1) wcscpy_s(out, maxLen, L"~1 hr");
+            else swprintf_s(out, maxLen, L"~%d hrs", hrs);
+            return;
+        }
+        int rounded = ((minutes + 2) / 5) * 5;
+        if (rounded < 5) rounded = 5;
+        if (rounded >= 60) { wcscpy_s(out, maxLen, L"~1 hr"); return; }
+        swprintf_s(out, maxLen, L"~%d min", rounded);
+    }
+
     void RenderDevicesTab(TrayRect body) {
         std::vector<const PeripheralDevice*> visible;
         int hiddenCount = 0;
@@ -1004,7 +1047,7 @@ struct FlyoutApp {
         int totalH = S(2);
         for (size_t i = 0; i < visible.size(); i++) {
             bool isExp = (!expandedDevId.empty() && wcscmp(visible[i]->persistentId, expandedDevId.c_str()) == 0);
-            int ch = S(48) + ((isExp && devExpandAnim > 0.005f) ? (int)lroundf(S(GetExpandedDrawerDip()) * devExpandAnim) : 0);
+            int ch = S(54) + ((isExp && devExpandAnim > 0.005f) ? (int)lroundf(S(GetExpandedDrawerDip()) * devExpandAnim) : 0);
             totalH += ch + S(6);
         }
         devicesMaxScrollPx = (float)std::max(0, totalH - vp.h);
@@ -1023,7 +1066,7 @@ struct FlyoutApp {
             for (size_t i = 0; i < visible.size(); i++) {
                 const PeripheralDevice* d = visible[i];
                 bool isExp = (!expandedDevId.empty() && wcscmp(d->persistentId, expandedDevId.c_str()) == 0);
-                int baseH = S(48);
+                int baseH = S(54);
                 int drawerH = (isExp && devExpandAnim > 0.005f) ? (int)lroundf(S(GetExpandedDrawerDip()) * devExpandAnim) : 0;
                 int cardH = baseH + drawerH;
 
@@ -1037,14 +1080,14 @@ struct FlyoutApp {
                         canvas.DrawRevealHover(row, (float)S(8), (float)pointerX, (float)pointerY, pointerInside, true, theme, dpi);
                     }
 
-                    TrayRect iconBox = { row.x + S(9), row.y + S(10), S(28), S(28) };
+                    TrayRect iconBox = { row.x + S(9), row.y + S(13), S(28), S(28) };
                     canvas.FillCircle(iconBox.x + iconBox.w * 0.5f, iconBox.y + iconBox.h * 0.5f, iconBox.w * 0.5f, theme.accent.WithAlpha(d->isConnected ? 42 : 20));
                     canvas.DrawText(GetDeviceGlyph(d->type), fonts.iconMd, d->isConnected ? theme.accent : theme.textMuted, iconBox, DT_CENTER);
 
                     int nameX = row.x + S(44);
-                    int nameW = row.w - S(44) - S(82);
+                    int nameW = row.w - S(44) - S(84);
                     canvas.DrawText(GetDeviceDisplayName(d), fonts.body, d->isIgnored ? theme.textMuted : theme.textPrimary,
-                        { nameX, row.y + S(7), nameW, S(18) }, DT_LEFT | DT_END_ELLIPSIS);
+                        { nameX, row.y + S(8), nameW, S(18) }, DT_LEFT | DT_END_ELLIPSIS);
 
                     const WCHAR* protoW = (d->protocol == PROTOCOL_KEYCHRON) ? L"Keychron" :
                                           (d->protocol == PROTOCOL_BLE_GATT) ? L"BLE" :
@@ -1053,9 +1096,19 @@ struct FlyoutApp {
                                           (d->chargingState == CHARGING_CHARGING) ? L"Charging" :
                                           (d->isCached || d->currentBattery < 0) ? L"Sleep" : L"Awake";
                     WCHAR sub[96];
-                    if (d->isIgnored) swprintf_s(sub, 96, L"%s \u00B7 %s \u00B7 Ignored", protoW, stateW);
-                    else swprintf_s(sub, 96, L"%s \u00B7 %s", protoW, stateW);
-                    canvas.DrawText(sub, fonts.micro, theme.textMuted, { nameX, row.y + S(25), nameW, S(16) }, DT_LEFT | DT_END_ELLIPSIS);
+                    if (d->isIgnored) {
+                        swprintf_s(sub, 96, L"%s \u00B7 %s \u00B7 Ignored", protoW, stateW);
+                    } else if (d->isConnected && d->chargingState != CHARGING_CHARGING && !d->isCached && d->currentBattery >= 0) {
+                        WCHAR awakeW[32];
+                        if (FormatAwakeDurationW(d->awakeSeconds, awakeW, 32)) {
+                            swprintf_s(sub, 96, L"%s \u00B7 %s \u00B7 %s", protoW, stateW, awakeW);
+                        } else {
+                            swprintf_s(sub, 96, L"%s \u00B7 %s", protoW, stateW);
+                        }
+                    } else {
+                        swprintf_s(sub, 96, L"%s \u00B7 %s", protoW, stateW);
+                    }
+                    canvas.DrawText(sub, fonts.micro, theme.textMuted, { nameX, row.y + S(27), nameW, S(16) }, DT_LEFT | DT_END_ELLIPSIS);
 
                     Rgba8 batCol = GetBatteryColor(d);
                     int displayBat = (d->currentBattery >= 0) ? d->currentBattery : d->lastBattery;
@@ -1063,17 +1116,23 @@ struct FlyoutApp {
                     if (d->isConnected && d->currentBattery >= 0) swprintf_s(batTxt, 16, L"%d%%", d->currentBattery);
                     else if (displayBat > 0) swprintf_s(batTxt, 16, L"%d%%", displayBat);
                     else wcscpy_s(batTxt, 16, L"--%");
-                    canvas.DrawText(batTxt, fonts.title, batCol, { row.Right() - S(72), row.y + S(7), S(48), S(20) }, DT_RIGHT);
+                    canvas.DrawText(batTxt, fonts.title, batCol, { row.Right() - S(72), row.y + S(6), S(48), S(19) }, DT_RIGHT);
 
-                    TrayRect barTrack = { row.Right() - S(68), row.y + S(31), S(44), S(4) };
+                    TrayRect barTrack = { row.Right() - S(68), row.y + S(28), S(44), S(4) };
                     canvas.FillRoundedRect(barTrack, 2.0f, theme.segmentTrack);
                     if (displayBat > 0) {
                         int fillW = std::max(S(3), (int)lroundf(barTrack.w * ClampF(displayBat / 100.0f, 0.0f, 1.0f)));
                         canvas.FillRoundedRect({ barTrack.x, barTrack.y, fillW, barTrack.h }, 2.0f, batCol);
                     }
 
+                    if (d->isConnected && !d->isIgnored && d->chargingState != CHARGING_CHARGING) {
+                        WCHAR estW[32];
+                        FormatEstimatedRemainingW(d->estimatedRemainingMinutes, estW, 32);
+                        canvas.DrawText(estW, fonts.micro, theme.textMuted, { row.Right() - S(82), row.y + S(35), S(58), S(14) }, DT_RIGHT);
+                    }
+
                     canvas.DrawText(isExp ? L"\uE70E" : L"\uE70D", fonts.iconSm, theme.textMuted,
-                        { row.Right() - S(20), row.y + S(14), S(14), S(20) }, DT_CENTER);
+                        { row.Right() - S(20), row.y + S(17), S(14), S(20) }, DT_CENTER);
 
                     TrayRect cRow = row;
                     if (cRow.y < vp.y) { cRow.h -= (vp.y - cRow.y); cRow.y = vp.y; }
@@ -1454,14 +1513,7 @@ struct FlyoutApp {
     }
 
     void SaveConfigAndReload() {
-        AppConfig tmpCfg = {};
-        PeripheralDevice tmpDevs[MAX_TRACKED_DEVICES] = {};
-        int tmpCount = 0;
-        LoadConfigAndDevices(&tmpCfg, tmpDevs, &tmpCount, MAX_TRACKED_DEVICES);
-        tmpCfg.refreshIntervalMs = config.refreshIntervalMs;
-        tmpCfg.lowAlertPct = config.lowAlertPct;
-        tmpCfg.themeMode = config.themeMode;
-        SaveConfigAndDevices(&tmpCfg, tmpDevs, tmpCount);
+        SaveConfigOnly(&config);
         SendDaemonCmd("CONFIG_RELOAD", 2000);
     }
 

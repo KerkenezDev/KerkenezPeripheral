@@ -499,12 +499,62 @@ static bool FetchStateEx(
     // Direct one-shot HID/BLE poll fallback
     LoadConfigAndDevices(outCfg, outDevs, outDevCount, MAX_TRACKED_DEVICES);
     PollAllPeripherals(outDevs, outDevCount, MAX_TRACKED_DEVICES);
+    LoadBatteryStats(outDevs, *outDevCount);
     FormatUtcIso8601Now(outMeta->updatedAtUtc, sizeof(outMeta->updatedAtUtc));
     outMeta->daemonPid = 0;
     outMeta->daemonRunning = false;
-    SaveConfigAndDevices(outCfg, outDevs, *outDevCount);
+    SaveDevicesOnly(outDevs, *outDevCount);
     SaveStateSnapshot(outCfg, outDevs, *outDevCount, 0, outMeta->updatedAtUtc);
     *outSource = "direct_hid";
+    return true;
+}
+
+static bool FormatAwakeDurationA(DWORD sec, char* out, size_t maxLen) {
+    if (!out || maxLen == 0) return false;
+    out[0] = '\0';
+    if (sec < 60u) return false;
+    if (sec < 3600u) {
+        sprintf_s(out, maxLen, "%lum", (unsigned long)(sec / 60u));
+    } else if (sec < 86400u) {
+        sprintf_s(out, maxLen, "%luh", (unsigned long)(sec / 3600u));
+    } else {
+        unsigned long days = (unsigned long)(sec / 86400u);
+        unsigned long hrs = (unsigned long)((sec % 86400u) / 3600u);
+        if (hrs > 0) sprintf_s(out, maxLen, "%lud %luh", days, hrs);
+        else sprintf_s(out, maxLen, "%lud", days);
+    }
+    return true;
+}
+
+static bool FormatEstimatedRemainingA(int minutes, char* out, size_t maxLen, bool spoken) {
+    if (!out || maxLen == 0 || minutes < 0) return false;
+    if (minutes >= 1440) {
+        int days = (minutes + 720) / 1440;
+        if (days < 1) days = 1;
+        if (spoken) sprintf_s(out, maxLen, days == 1 ? "About 1 day remaining." : "About %d days remaining.", days);
+        else if (days == 1) strcpy_s(out, maxLen, "~1 day");
+        else sprintf_s(out, maxLen, "~%d days", days);
+        return true;
+    }
+    if (minutes >= 60) {
+        int hrs = (minutes + 30) / 60;
+        if (hrs >= 24) {
+            strcpy_s(out, maxLen, spoken ? "About 1 day remaining." : "~1 day");
+            return true;
+        }
+        if (spoken) sprintf_s(out, maxLen, hrs <= 1 ? "About 1 hour remaining." : "About %d hours remaining.", hrs);
+        else if (hrs <= 1) strcpy_s(out, maxLen, "~1 hr");
+        else sprintf_s(out, maxLen, "~%d hrs", hrs);
+        return true;
+    }
+    int rounded = ((minutes + 2) / 5) * 5;
+    if (rounded < 5) rounded = 5;
+    if (rounded >= 60) {
+        strcpy_s(out, maxLen, spoken ? "About 1 hour remaining." : "~1 hr");
+        return true;
+    }
+    if (spoken) sprintf_s(out, maxLen, "About %d minutes remaining.", rounded);
+    else sprintf_s(out, maxLen, "~%d min", rounded);
     return true;
 }
 
@@ -606,6 +656,14 @@ static std::string BuildSpeechJson(
             if (!ttsParts.empty()) ttsParts += " ";
             ttsParts += buf;
 
+            if (reported.size() == 1 && d->isConnected && d->chargingState != CHARGING_CHARGING && d->estimatedRemainingMinutes >= 0) {
+                char estSpoken[64];
+                if (FormatEstimatedRemainingA(d->estimatedRemainingMinutes, estSpoken, sizeof(estSpoken), true)) {
+                    ttsParts += " ";
+                    ttsParts += estSpoken;
+                }
+            }
+
             if (!d->isIgnored && d->chargingState != CHARGING_CHARGING && d->currentBattery <= cfg.lowAlertPct) {
                 anyLow = true;
             }
@@ -654,19 +712,31 @@ static void PrintDevicesHuman(const PeripheralDevice* devs, int count, const cha
     }
     for (int i = 0; i < count; i++) {
         std::string name = WideToUtf8(GetDeviceDisplayName(&devs[i]));
+        char extra[96] = {0};
+        if (!devs[i].isIgnored && devs[i].isConnected && devs[i].chargingState != CHARGING_CHARGING) {
+            char awakeA[32] = {0}, estA[32] = {0};
+            bool hasAwake = (!devs[i].isCached && devs[i].currentBattery >= 0 &&
+                             FormatAwakeDurationA(devs[i].awakeSeconds, awakeA, sizeof(awakeA)));
+            bool hasEst = FormatEstimatedRemainingA(devs[i].estimatedRemainingMinutes, estA, sizeof(estA), false);
+            if (hasAwake && hasEst) sprintf_s(extra, sizeof(extra), "  awake %s  est %s", awakeA, estA);
+            else if (hasAwake) sprintf_s(extra, sizeof(extra), "  awake %s", awakeA);
+            else if (hasEst) sprintf_s(extra, sizeof(extra), "  est %s", estA);
+        }
         if (devs[i].currentBattery >= 0) {
-            printf("  - %-28s  %3d%%  [%-11s]  [%-12s]%s\n",
+            printf("  - %-28s  %3d%%  [%-11s]  [%-12s]%s%s\n",
                 name.c_str(),
                 devs[i].currentBattery,
                 GetChargingString(devs[i].chargingState),
                 GetDeviceStateString(&devs[i]),
-                devs[i].isIgnored ? " (ignored)" : "");
+                devs[i].isIgnored ? " (ignored)" : "",
+                extra);
         } else {
-            printf("  - %-28s   --%%  [%-11s]  [%-12s]%s\n",
+            printf("  - %-28s   --%%  [%-11s]  [%-12s]%s%s\n",
                 name.c_str(),
                 GetChargingString(devs[i].chargingState),
                 GetDeviceStateString(&devs[i]),
-                devs[i].isIgnored ? " (ignored)" : "");
+                devs[i].isIgnored ? " (ignored)" : "",
+                extra);
         }
     }
 }
@@ -946,7 +1016,7 @@ static int HandleConfig(const GlobalOptions& opts) {
             }
         }
 
-        if (!SaveConfigAndDevices(&cfg, devs, devCount)) {
+        if (!SaveConfigOnly(&cfg)) {
             return EmitError(opts, EXIT_RUNTIME_ERROR, "IO_ERROR",
                 "Failed to save configuration file.", NULL);
         }

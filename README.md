@@ -16,7 +16,9 @@ Designed as part of the **Kerkenez** tool suite, it provides real-time battery l
   - **Standard USB HID Power / Battery** (`0x84` Power Device, `0x85` Battery System, `0x0C` Consumer Control).
 - **Multi-Device Tracking & Container ID Deduplication**: Tracks up to 32 simultaneous peripherals with smooth expandable dropdowns for inline renaming, ignoring, and hiding (with confirmation & Unhide drawer in Settings).
 - **Lazy-Loaded TintedGlass Tray Flyout**: Windhawk-style frosted Acrylic popup matching `KerkenezVault` and `KerkenezMusic` — zero UI/DWM/DIB resources sit in memory while closed, and everything unloads + trims the working set immediately on dismiss.
-- **Built-in CLI Installer**: One-click `Install CLI` / `Update CLI` / `CLI Installed` button in Settings backed by `HKCU\Software\Kerkenez\Peripheral\CliVersion` with HTTPS + SHA-256 verification.
+- **Estimated Battery Life & Awake-Time Tracking**: Tracks compact POD per-device discharge statistics (`~56 B/device`) with wall-clock persistence across reboots, flicker-safe charge detection, `100%` plateau guardrails, disconnected pauses, and a gentle warmup gate before showing calm rounded estimates (`~3 days`, `~14 hrs`, `~45 min`) under the battery bar and cumulative awake time on the left subtitle.
+- **Zero-Write-Spam Dirty-Tracked Persistence**: Splits config, device metadata, runtime state, and throttled battery stats so unchanged background polls perform zero SSD writes.
+- **Built-in CLI Installer & Shortcuts**: One-click `Install CLI` / `Update CLI` / `CLI Installed` button in Settings backed by `HKCU\Software\Kerkenez\Peripheral\CliVersion` with HTTPS + SHA-256 verification, plus a one-click button to create or update Start Menu (`Kerkenez` folder) and Desktop shortcuts.
 - **Configurable Low-Battery Alerts**: Suppresses alerts while charging, persists `LowBatteryAlertPct` (default `15%`, reset hysteresis `+5%`).
 - **Companion Console CLI (`kperipheral.exe`)**:
   - Adheres to the Kerkenez Suite CLI & Voice Agent Contract (`v1`).
@@ -59,9 +61,10 @@ Configuration and runtime state are stored atomically under:
 ```text
 %APPDATA%\Kerkenez\peripheral\
 ```
-- `config.json`: global settings (`RefreshIntervalMs`, `LowBatteryAlertPct`, `StartWithWindows`) and device list.
-- `devices.json`: tracked devices, custom names, ignore flags, and last known battery levels.
-- `state.json`: timestamped `snake_case` snapshot (`schema_version: 1`, `updated_at`, `daemon_pid`, `charging`, `state`).
+- `config.json`: global settings only (`RefreshIntervalMs`, `LowBatteryAlertPct`, `Theme`, `StartWithWindows`).
+- `devices.json`: tracked devices, custom names, ignore/hide flags, and last known battery levels.
+- `state.json`: timestamped `snake_case` snapshot (`schema_version: 1`, `updated_at`, `daemon_pid`, `charging`, `state`, `awake_seconds`, `estimated_remaining_minutes`).
+- `battery_stats.json`: compact O(1) per-device discharge summary and active segment (`ewma_wall_sec_per_pct`, `observed_pct`, `tracked_span_sec`, `awake_sec_since_charge`, `sleep_sec_since_charge`, `anchor_battery`, `segment_wall_sec`, `last_poll_unix`), flushed only when a discharge sample commits (throttled to at most once every 30 min) or on clean shutdown.
 
 **Automatic migration from `KerkenezRazer`:** On first launch, if `%APPDATA%\Kerkenez\peripheral\` has no `config.json`/`devices.json` yet, existing files from `%APPDATA%\Kerkenez\razer\` are copied non-destructively, and legacy `HKCU\...\Run` entries (`KerkenezRazer`, `Razer Charge`) are migrated cleanly to `KerkenezPeripheral`.
 
