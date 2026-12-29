@@ -23,6 +23,10 @@
 #define MUTEX_NAME L"KerkenezPeripheral_Native_SingleInstance_Mutex_9876"
 
 #define APP_REG_KEY L"Software\\Kerkenez\\Peripheral"
+#define UNINSTALL_REG_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\KerkenezPeripheral"
+#define APP_DISPLAY_NAME_W L"Kerkenez Peripheral"
+#define APP_PUBLISHER_W L"KerkenezDev"
+#define APP_URL_INFO_ABOUT_W L"https://github.com/KerkenezDev/KerkenezPeripheral"
 #define RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define RUN_VALUE_NAME L"KerkenezPeripheral"
 #define LEGACY_RUN_VALUE_RAZER L"KerkenezRazer"
@@ -171,6 +175,8 @@ void TrimWorkingSetMemory();
 bool GetSuiteCliBinDir(WCHAR* outDir, DWORD maxLen);
 bool GetSuiteCliExePath(WCHAR* outPath, DWORD maxLen);
 void WriteAppRegistryInfo(const WCHAR* exePath);
+void WriteUninstallRegistryInfo(const WCHAR* exePath);
+void RemoveAppAndUninstallRegistryInfo();
 bool ReadRegisteredAppPath(WCHAR* outPath, DWORD maxLen);
 bool ReadInstalledCliVersion(WCHAR* outVer, DWORD maxLen);
 bool WriteInstalledCliVersion(const WCHAR* ver);

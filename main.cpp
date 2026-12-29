@@ -3,6 +3,7 @@
 #include "peripheral_flyout.h"
 
 #include <shellapi.h>
+#include <shlobj.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -792,6 +793,89 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     return 0;
 }
 
+static void RemoveStartMenuAndDesktopShortcuts() {
+    WCHAR programsDir[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, programsDir))) {
+        WCHAR kerkenezDir[MAX_PATH] = {0};
+        WCHAR smShortcut[MAX_PATH] = {0};
+        WCHAR legacyShortcut[MAX_PATH] = {0};
+        if (swprintf_s(kerkenezDir, MAX_PATH, L"%s\\Kerkenez", programsDir) > 0) {
+            if (swprintf_s(smShortcut, MAX_PATH, L"%s\\Kerkenez Peripheral.lnk", kerkenezDir) > 0) {
+                DeleteFileW(smShortcut);
+            }
+            RemoveDirectoryW(kerkenezDir);
+        }
+        if (swprintf_s(legacyShortcut, MAX_PATH, L"%s\\Kerkenez Peripheral.lnk", programsDir) > 0) {
+            DeleteFileW(legacyShortcut);
+        }
+    }
+
+    WCHAR deskDir[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT, deskDir))) {
+        WCHAR deskShortcut[MAX_PATH] = {0};
+        if (swprintf_s(deskShortcut, MAX_PATH, L"%s\\Kerkenez Peripheral.lnk", deskDir) > 0) {
+            DeleteFileW(deskShortcut);
+        }
+    }
+}
+
+static int RunUninstallHandler(bool quiet) {
+    if (!quiet) {
+        int answer = MessageBoxW(
+            NULL,
+            L"This will stop Kerkenez Peripheral and remove its startup entry, Windows Installed Apps and registry entries, "
+            L"Start Menu and Desktop shortcuts, and the companion CLI (kperipheral.exe).\n\n"
+            L"Your settings under %APPDATA%\\Kerkenez\\peripheral and the executable file itself will be preserved.\n\n"
+            L"Continue?",
+            L"Uninstall Kerkenez Peripheral",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2
+        );
+        if (answer != IDYES) {
+            return 0;
+        }
+    }
+
+    std::string resp;
+    SendIpcCommand("stop", &resp, 2000);
+
+    HWND hFly = FindWindowW(FLYOUT_WINDOW_CLASS, NULL);
+    if (hFly) {
+        PostMessageW(hFly, WM_CLOSE, 0, 0);
+    }
+
+    for (int i = 0; i < 30; i++) {
+        HWND hDaemon = FindWindowW(WINDOW_CLASS, NULL);
+        if (!hDaemon) {
+            break;
+        }
+        if (i == 5) {
+            PostMessageW(hDaemon, WM_CLOSE, 0, 0);
+        }
+        Sleep(100);
+    }
+
+    SetAutoStartEnabled(false, NULL);
+    RemoveStartMenuAndDesktopShortcuts();
+
+    WCHAR cliExe[MAX_PATH] = {0};
+    if (GetSuiteCliExePath(cliExe, MAX_PATH)) {
+        DeleteFileW(cliExe);
+    }
+
+    RemoveAppAndUninstallRegistryInfo();
+
+    if (!quiet) {
+        MessageBoxW(
+            NULL,
+            L"Kerkenez Peripheral has been unregistered and cleaned up.\n\n"
+            L"You can now delete KerkenezPeripheral.exe if desired.",
+            L"Uninstall Kerkenez Peripheral",
+            MB_OK | MB_ICONINFORMATION
+        );
+    }
+    return 0;
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     (void)hPrevInstance;
     (void)lpCmdLine;
@@ -809,16 +893,50 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     const WCHAR* rawCmd = GetCommandLineW();
     if (rawCmd) {
-        const WCHAR* flyArg = wcsstr(rawCmd, L"--flyout");
-        if (flyArg) {
-            int x = 0, y = 0;
-            if (swscanf_s(flyArg + 8, L"%d %d", &x, &y) != 2) {
-                POINT pt;
-                GetCursorPos(&pt);
-                x = pt.x;
-                y = pt.y;
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(rawCmd, &argc);
+        if (argv) {
+            for (int i = 1; i < argc; i++) {
+                if (_wcsicmp(argv[i], L"--flyout") == 0) {
+                    int x = 0, y = 0;
+                    bool parsed = false;
+                    if (i + 2 < argc) {
+                        WCHAR* endX = NULL;
+                        WCHAR* endY = NULL;
+                        long px = wcstol(argv[i + 1], &endX, 10);
+                        long py = wcstol(argv[i + 2], &endY, 10);
+                        if (endX != argv[i + 1] && *endX == L'\0' &&
+                            endY != argv[i + 2] && *endY == L'\0') {
+                            x = (int)px;
+                            y = (int)py;
+                            parsed = true;
+                        }
+                    }
+                    if (!parsed) {
+                        POINT pt;
+                        GetCursorPos(&pt);
+                        x = pt.x;
+                        y = pt.y;
+                    }
+                    LocalFree(argv);
+                    return RunFlyoutProcess(hInstance, x, y);
+                }
+                if (_wcsicmp(argv[i], L"--uninstall") == 0) {
+                    bool quiet = false;
+                    for (int j = 1; j < argc; j++) {
+                        if (_wcsicmp(argv[j], L"--quiet") == 0 ||
+                            _wcsicmp(argv[j], L"/quiet") == 0 ||
+                            _wcsicmp(argv[j], L"-q") == 0 ||
+                            _wcsicmp(argv[j], L"/S") == 0) {
+                            quiet = true;
+                            break;
+                        }
+                    }
+                    LocalFree(argv);
+                    return RunUninstallHandler(quiet);
+                }
             }
-            return RunFlyoutProcess(hInstance, x, y);
+            LocalFree(argv);
         }
     }
 
@@ -832,6 +950,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     GetModuleFileNameW(NULL, exePath, MAX_PATH);
     MigrateLegacyAutoStartIfNeeded(exePath);
     WriteAppRegistryInfo(exePath);
+    WriteUninstallRegistryInfo(exePath);
 
     InitializeCriticalSection(&g_deviceLock);
     g_refreshDoneEvent = CreateEventW(NULL, TRUE, TRUE, NULL);

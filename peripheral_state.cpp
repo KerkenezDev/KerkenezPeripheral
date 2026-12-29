@@ -169,6 +169,94 @@ void WriteAppRegistryInfo(const WCHAR* exePath) {
     RegCloseKey(hKey);
 }
 
+static void SetRegSzValue(HKEY hKey, const WCHAR* name, const WCHAR* value) {
+    if (!value) return;
+    RegSetValueExW(hKey, name, 0, REG_SZ, (const BYTE*)value,
+        (DWORD)((wcslen(value) + 1) * sizeof(WCHAR)));
+}
+
+static void SetRegDwordValue(HKEY hKey, const WCHAR* name, DWORD value) {
+    RegSetValueExW(hKey, name, 0, REG_DWORD, (const BYTE*)&value, sizeof(DWORD));
+}
+
+void WriteUninstallRegistryInfo(const WCHAR* exePath) {
+    if (!exePath || exePath[0] == L'\0') return;
+
+    WCHAR installDir[MAX_PATH] = {0};
+    wcsncpy_s(installDir, MAX_PATH, exePath, _TRUNCATE);
+    WCHAR* lastSep = NULL;
+    for (WCHAR* p = installDir; *p != L'\0'; p++) {
+        if (*p == L'\\' || *p == L'/') lastSep = p;
+    }
+    if (lastSep) {
+        if (lastSep == installDir + 2 && installDir[1] == L':') {
+            lastSep[1] = L'\0';
+        } else {
+            *lastSep = L'\0';
+        }
+    }
+
+    HKEY hKey = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, UNINSTALL_REG_KEY, 0, NULL, 0,
+            KEY_READ | KEY_WRITE, NULL, &hKey, NULL) != ERROR_SUCCESS) {
+        return;
+    }
+
+    WCHAR displayIcon[MAX_PATH + 8] = {0};
+    WCHAR uninstallCmd[MAX_PATH + 32] = {0};
+    WCHAR quietUninstallCmd[MAX_PATH + 48] = {0};
+    swprintf_s(displayIcon, _countof(displayIcon), L"%s,0", exePath);
+    swprintf_s(uninstallCmd, _countof(uninstallCmd), L"\"%s\" --uninstall", exePath);
+    swprintf_s(quietUninstallCmd, _countof(quietUninstallCmd), L"\"%s\" --uninstall --quiet", exePath);
+
+    SetRegSzValue(hKey, L"DisplayName", APP_DISPLAY_NAME_W);
+    SetRegSzValue(hKey, L"DisplayVersion", APP_VERSION_W);
+    SetRegSzValue(hKey, L"Publisher", APP_PUBLISHER_W);
+    SetRegSzValue(hKey, L"InstallLocation", installDir);
+    SetRegSzValue(hKey, L"DisplayIcon", displayIcon);
+    SetRegSzValue(hKey, L"UninstallString", uninstallCmd);
+    SetRegSzValue(hKey, L"QuietUninstallString", quietUninstallCmd);
+    SetRegSzValue(hKey, L"URLInfoAbout", APP_URL_INFO_ABOUT_W);
+    SetRegDwordValue(hKey, L"NoModify", 1);
+    SetRegDwordValue(hKey, L"NoRepair", 1);
+
+    unsigned int maj = 0, min = 0;
+    if (swscanf_s(APP_VERSION_W, L"%u.%u", &maj, &min) == 2) {
+        SetRegDwordValue(hKey, L"MajorVersion", (DWORD)maj);
+        SetRegDwordValue(hKey, L"MinorVersion", (DWORD)min);
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA fad = {0};
+    if (GetFileAttributesExW(exePath, GetFileExInfoStandard, &fad)) {
+        ULARGE_INTEGER sz;
+        sz.LowPart = fad.nFileSizeLow;
+        sz.HighPart = fad.nFileSizeHigh;
+        ULONGLONG kb = (sz.QuadPart + 1023ULL) / 1024ULL;
+        if (kb < 1ULL) kb = 1ULL;
+        if (kb > 0xFFFFFFFFULL) kb = 0xFFFFFFFFULL;
+        SetRegDwordValue(hKey, L"EstimatedSize", (DWORD)kb);
+    }
+
+    WCHAR existingDate[32] = {0};
+    DWORD type = 0;
+    DWORD byteSize = sizeof(existingDate);
+    LSTATUS st = RegQueryValueExW(hKey, L"InstallDate", NULL, &type, (LPBYTE)existingDate, &byteSize);
+    if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || existingDate[0] == L'\0') {
+        SYSTEMTIME lt;
+        GetLocalTime(&lt);
+        WCHAR dateBuf[16] = {0};
+        swprintf_s(dateBuf, _countof(dateBuf), L"%04u%02u%02u", lt.wYear, lt.wMonth, lt.wDay);
+        SetRegSzValue(hKey, L"InstallDate", dateBuf);
+    }
+
+    RegCloseKey(hKey);
+}
+
+void RemoveAppAndUninstallRegistryInfo() {
+    RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_REG_KEY);
+    RegDeleteTreeW(HKEY_CURRENT_USER, APP_REG_KEY);
+}
+
 static bool ReadAppRegString(const WCHAR* valueName, WCHAR* outVal, DWORD maxLen) {
     if (!outVal || maxLen == 0) return false;
     outVal[0] = L'\0';
