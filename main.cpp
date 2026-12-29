@@ -157,18 +157,27 @@ static void UpdateDeviceBatteryStats(PeripheralDevice* dev, ULONGLONG nowUnix, D
     if (isCharging) {
         chargeDetected = true;
         st->chargeJumpStreak = 0;
-    } else if (unknownCharging && !isCached && curBat >= 0 && st->prevBattery >= 0) {
-        int jump = curBat - (int)st->prevBattery;
-        if (jump >= 3) {
-            chargeDetected = true;
-            st->chargeJumpStreak = 0;
-        } else if (jump >= 2) {
-            st->chargeJumpStreak++;
-            if (st->chargeJumpStreak >= 2) {
+    } else if (!isCached && curBat >= 0) {
+        int prevJump = (st->prevBattery >= 0) ? (curBat - (int)st->prevBattery) : 0;
+        int anchorJump = (st->anchorBattery >= 0) ? (curBat - (int)st->anchorBattery) : 0;
+        if (unknownCharging) {
+            if (prevJump >= 3 || anchorJump >= 3) {
                 chargeDetected = true;
+                st->chargeJumpStreak = 0;
+            } else if (prevJump >= 2) {
+                st->chargeJumpStreak++;
+                if (st->chargeJumpStreak >= 2) {
+                    chargeDetected = true;
+                    st->chargeJumpStreak = 0;
+                }
+            } else {
                 st->chargeJumpStreak = 0;
             }
         } else {
+            // Protocol reports CHARGING_DISCHARGING: require >= +5% jump to catch wall/wired/offline charges without tripping on sensor bounce
+            if (prevJump >= 5 || anchorJump >= 5) {
+                chargeDetected = true;
+            }
             st->chargeJumpStreak = 0;
         }
     } else {
@@ -183,10 +192,10 @@ static void UpdateDeviceBatteryStats(PeripheralDevice* dev, ULONGLONG nowUnix, D
         st->sleepSecSinceCharge = 0;
         st->segmentWallSec = 0;
         st->segmentAwakeSec = 0;
-        st->anchorBattery = -1;
+        st->anchorBattery = (isCharging || curBat < 0 || (unknownCharging && curBat == 100)) ? (SHORT)-1 : (SHORT)curBat;
         if (curBat >= 0) st->prevBattery = (SHORT)curBat;
         dev->awakeSeconds = 0;
-        dev->estimatedRemainingMinutes = -1;
+        dev->estimatedRemainingMinutes = isCharging ? -1 : ComputeEstimatedRemainingMinutes(dev);
         return;
     }
 
